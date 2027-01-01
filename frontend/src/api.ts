@@ -1,0 +1,138 @@
+const API_URL = import.meta.env.VITE_API_URL ?? "http://localhost:8000";
+
+export interface Project {
+  id: number;
+  name: string;
+  budget_usd: number;
+  spent_usd: number;
+  budget_used_pct: number;
+}
+
+export interface ProjectCreated extends Project {
+  api_key: string;
+}
+
+export interface ModelMix {
+  model: string;
+  tier: string;
+  requests: number;
+  estimated_cost_usd: number;
+}
+
+export interface DashboardSummary {
+  total_requests: number;
+  successful_requests: number;
+  cache_hits: number;
+  errors: number;
+  estimated_cost_usd: number;
+  premium_only_cost_usd: number;
+  estimated_cost_saved_usd: number;
+  latency_p50_ms: number;
+  latency_p95_ms: number;
+  mock_mode: boolean;
+  model_mix: ModelMix[];
+  spend_by_project: Project[];
+}
+
+export interface RequestItem {
+  id: number;
+  project: string;
+  model: string | null;
+  prompt_preview: string;
+  routing_reason: string;
+  status: string;
+  cache_hit: boolean;
+  input_tokens: number;
+  output_tokens: number;
+  estimated_cost_usd: number;
+  latency_ms: number;
+  created_at: string | null;
+}
+
+export interface RequestPage {
+  items: RequestItem[];
+  total: number;
+  page: number;
+  page_size: number;
+  pages: number;
+}
+
+export interface ChatResponse {
+  answer: string;
+  model: string;
+  provider: string;
+  tier: string;
+  routing_reason: string;
+  cache_hit: boolean;
+  input_tokens: number;
+  output_tokens: number;
+  estimated_cost_usd: number;
+  latency_ms: number;
+  mock: boolean;
+}
+
+export interface EvalCategory {
+  category: string;
+  total: number;
+  passed: number;
+  quality_score: number;
+  estimated_cost_usd: number;
+}
+
+export interface EvalRun {
+  id: number;
+  mode: "routed" | "premium_only";
+  status: string;
+  quality_score: number | null;
+  prompt_count: number;
+  passed_count: number;
+  estimated_cost_usd: number;
+  error: string | null;
+  created_at: string | null;
+  completed_at: string | null;
+  categories: EvalCategory[];
+}
+
+export interface EvalList {
+  runs: EvalRun[];
+  mock_mode: boolean;
+}
+
+async function request<T>(path: string, init?: RequestInit): Promise<T> {
+  const response = await fetch(`${API_URL}${path}`, {
+    headers: { "Content-Type": "application/json", ...(init?.headers ?? {}) },
+    ...init,
+  });
+  if (!response.ok) {
+    const body = (await response.json().catch(() => null)) as { detail?: string } | null;
+    throw new Error(body?.detail ?? `Request failed (${response.status})`);
+  }
+  return (await response.json()) as T;
+}
+
+export const api = {
+  summary: () => request<DashboardSummary>("/dashboard/summary"),
+  projects: () => request<Project[]>("/projects"),
+  createProject: (name: string, budgetUsd: number) =>
+    request<ProjectCreated>("/projects", {
+      method: "POST",
+      body: JSON.stringify({ name, budget_usd: budgetUsd }),
+    }),
+  requests: (params: { q?: string; status?: string; page: number; pageSize: number }) => {
+    const query = new URLSearchParams({
+      page: String(params.page),
+      page_size: String(params.pageSize),
+    });
+    if (params.q) query.set("q", params.q);
+    if (params.status) query.set("status", params.status);
+    return request<RequestPage>(`/requests?${query.toString()}`);
+  },
+  chat: (apiKey: string, prompt: string) =>
+    request<ChatResponse>("/v1/chat", {
+      method: "POST",
+      headers: { Authorization: `Bearer ${apiKey}` },
+      body: JSON.stringify({ prompt, max_tokens: 256 }),
+    }),
+  evals: () => request<EvalList>("/evals"),
+  runEvals: () => request<EvalList>("/evals/run", { method: "POST" }),
+};

@@ -1,0 +1,34 @@
+import os
+
+
+def _normalise_database_url(url):
+    # Hosts like Render hand out postgres:// or postgresql:// URLs;
+    # SQLAlchemy with the psycopg driver needs the explicit dialect.
+    if url.startswith("postgres://"):
+        return "postgresql+psycopg://" + url[len("postgres://"):]
+    if url.startswith("postgresql://"):
+        return "postgresql+psycopg://" + url[len("postgresql://"):]
+    return url
+
+
+class Settings:
+    database_url = _normalise_database_url(
+        os.getenv("DATABASE_URL", "sqlite:///./routewise.db"))
+    redis_url = os.getenv("REDIS_URL", "")
+    groq_api_key = os.getenv("GROQ_API_KEY", "")
+    gemini_api_key = os.getenv("GEMINI_API_KEY", "")
+    # Mock providers are the default. Real provider calls happen only when
+    # ROUTEWISE_MOCK=0 AND the matching provider key is present in the env.
+    mock_mode = os.getenv("ROUTEWISE_MOCK", "1") != "0"
+    max_prompt_chars = int(os.getenv("MAX_PROMPT_CHARS", "8000"))
+    max_output_tokens = int(os.getenv("MAX_OUTPUT_TOKENS", "1024"))
+    # Evals run inline in the gateway by default so a local mock run works
+    # end to end with no extra service. Set EVAL_INLINE=0 when the separate
+    # worker service is running; it polls for queued eval runs instead.
+    eval_inline = os.getenv("EVAL_INLINE", "1") != "0"
+    cors_origins = [origin.strip() for origin in
+                    os.getenv("CORS_ORIGINS", "http://localhost:5173").split(",")
+                    if origin.strip()]
+
+
+settings = Settings()

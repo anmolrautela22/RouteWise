@@ -1,0 +1,2 @@
+# The worker reuses the backend package, so it shares its dependencies.
+-r ../backend/requirements.txt

@@ -1,0 +1,455 @@
+{
+  "description": "Fixed evaluation set: 25 simple prompts (extraction, formatting, classification) that routing should send to a cheap model, and 25 hard prompts (reasoning, maths, coding) that routing should send to a strong model. Each prompt has expected keywords; an answer passes when every expected keyword appears in it (case-insensitive). In mock mode answers are deterministic placeholders, so mock scores prove the harness and cost accounting, not model quality.",
+  "prompts": [
+    {
+      "category": "extraction",
+      "difficulty": "simple",
+      "expected": [
+        "sunflower"
+      ],
+      "id": "simple-01",
+      "prompt": "Reply with exactly this word: sunflower"
+    },
+    {
+      "category": "extraction",
+      "difficulty": "simple",
+      "expected": [
+        "monsoon"
+      ],
+      "id": "simple-02",
+      "prompt": "Reply with exactly this word: monsoon"
+    },
+    {
+      "category": "extraction",
+      "difficulty": "simple",
+      "expected": [
+        "bicycle"
+      ],
+      "id": "simple-03",
+      "prompt": "Reply with exactly this word: bicycle"
+    },
+    {
+      "category": "extraction",
+      "difficulty": "simple",
+      "expected": [
+        "notebook"
+      ],
+      "id": "simple-04",
+      "prompt": "Reply with exactly this word: notebook"
+    },
+    {
+      "category": "extraction",
+      "difficulty": "simple",
+      "expected": [
+        "elephant"
+      ],
+      "id": "simple-05",
+      "prompt": "Reply with exactly this word: elephant"
+    },
+    {
+      "category": "extraction",
+      "difficulty": "simple",
+      "expected": [
+        "guitar"
+      ],
+      "id": "simple-06",
+      "prompt": "Reply with exactly this word: guitar"
+    },
+    {
+      "category": "extraction",
+      "difficulty": "simple",
+      "expected": [
+        "mountain"
+      ],
+      "id": "simple-07",
+      "prompt": "Reply with exactly this word: mountain"
+    },
+    {
+      "category": "extraction",
+      "difficulty": "simple",
+      "expected": [
+        "library"
+      ],
+      "id": "simple-08",
+      "prompt": "Reply with exactly this word: library"
+    },
+    {
+      "category": "extraction",
+      "difficulty": "simple",
+      "expected": [
+        "chocolate"
+      ],
+      "id": "simple-09",
+      "prompt": "Reply with exactly this word: chocolate"
+    },
+    {
+      "category": "extraction",
+      "difficulty": "simple",
+      "expected": [
+        "umbrella"
+      ],
+      "id": "simple-10",
+      "prompt": "Reply with exactly this word: umbrella"
+    },
+    {
+      "category": "formatting",
+      "difficulty": "simple",
+      "expected": [
+        "good morning"
+      ],
+      "id": "simple-11",
+      "prompt": "Repeat this phrase exactly: good morning"
+    },
+    {
+      "category": "formatting",
+      "difficulty": "simple",
+      "expected": [
+        "hello"
+      ],
+      "id": "simple-12",
+      "prompt": "Write this word in uppercase: hello"
+    },
+    {
+      "category": "formatting",
+      "difficulty": "simple",
+      "expected": [
+        "7"
+      ],
+      "id": "simple-13",
+      "prompt": "Repeat this digit exactly: 7"
+    },
+    {
+      "category": "formatting",
+      "difficulty": "simple",
+      "expected": [
+        "thank you"
+      ],
+      "id": "simple-14",
+      "prompt": "Repeat this phrase exactly: thank you very much"
+    },
+    {
+      "category": "formatting",
+      "difficulty": "simple",
+      "expected": [
+        "banana"
+      ],
+      "id": "simple-15",
+      "prompt": "Write this word in lowercase: BANANA"
+    },
+    {
+      "category": "formatting",
+      "difficulty": "simple",
+      "expected": [
+        "silchar"
+      ],
+      "id": "simple-16",
+      "prompt": "Repeat this city name exactly: Silchar"
+    },
+    {
+      "category": "formatting",
+      "difficulty": "simple",
+      "expected": [
+        "turquoise"
+      ],
+      "id": "simple-17",
+      "prompt": "Write this colour name exactly: turquoise"
+    },
+    {
+      "category": "formatting",
+      "difficulty": "simple",
+      "expected": [
+        "tomorrow"
+      ],
+      "id": "simple-18",
+      "prompt": "Repeat this phrase exactly: see you tomorrow"
+    },
+    {
+      "category": "classification",
+      "difficulty": "simple",
+      "expected": [
+        "positive"
+      ],
+      "id": "simple-19",
+      "prompt": "Is this sentiment positive or negative? I love this sunny day."
+    },
+    {
+      "category": "classification",
+      "difficulty": "simple",
+      "expected": [
+        "negative"
+      ],
+      "id": "simple-20",
+      "prompt": "Is this sentiment positive or negative? This soup tastes awful."
+    },
+    {
+      "category": "classification",
+      "difficulty": "simple",
+      "expected": [
+        "mammal"
+      ],
+      "id": "simple-21",
+      "prompt": "Is a cat a mammal or a reptile? Answer with one word."
+    },
+    {
+      "category": "classification",
+      "difficulty": "simple",
+      "expected": [
+        "cold"
+      ],
+      "id": "simple-22",
+      "prompt": "Is ice hot or cold? Answer with one word."
+    },
+    {
+      "category": "classification",
+      "difficulty": "simple",
+      "expected": [
+        "blue"
+      ],
+      "id": "simple-23",
+      "prompt": "Is the sky above us blue or green on a clear day?"
+    },
+    {
+      "category": "classification",
+      "difficulty": "simple",
+      "expected": [
+        "vehicle"
+      ],
+      "id": "simple-24",
+      "prompt": "Is a bicycle a vehicle or a fruit? Answer with one word."
+    },
+    {
+      "category": "classification",
+      "difficulty": "simple",
+      "expected": [
+        "liquid"
+      ],
+      "id": "simple-25",
+      "prompt": "Is water a liquid or a metal at room temperature?"
+    },
+    {
+      "category": "reasoning",
+      "difficulty": "hard",
+      "expected": [
+        "induction"
+      ],
+      "id": "hard-01",
+      "prompt": "Prove step by step that the sum of the first n odd numbers equals n squared, and explain why the inductive step works."
+    },
+    {
+      "category": "reasoning",
+      "difficulty": "hard",
+      "expected": [
+        "handshake"
+      ],
+      "id": "hard-02",
+      "prompt": "Compare and contrast TCP and UDP step by step, covering reliability, ordering, and when each trade-off is worth it."
+    },
+    {
+      "category": "reasoning",
+      "difficulty": "hard",
+      "expected": [
+        "9 sheep"
+      ],
+      "id": "hard-03",
+      "prompt": "A farmer has 17 sheep and all but 9 run away. Explain step by step how many sheep remain and why people get this wrong."
+    },
+    {
+      "category": "reasoning",
+      "difficulty": "hard",
+      "expected": [
+        "log"
+      ],
+      "id": "hard-04",
+      "prompt": "Derive step by step why a binary search needs sorted input, and analyse the complexity trade-offs against linear search."
+    },
+    {
+      "category": "reasoning",
+      "difficulty": "hard",
+      "expected": [
+        "rayleigh"
+      ],
+      "id": "hard-05",
+      "prompt": "Explain step by step why the sky appears blue, covering scattering, wavelength dependence, and why sunsets look red."
+    },
+    {
+      "category": "reasoning",
+      "difficulty": "hard",
+      "expected": [
+        "euclid"
+      ],
+      "id": "hard-06",
+      "prompt": "Prove step by step that there are infinitely many prime numbers, following the classic contradiction argument."
+    },
+    {
+      "category": "reasoning",
+      "difficulty": "hard",
+      "expected": [
+        "burst"
+      ],
+      "id": "hard-07",
+      "prompt": "Architect a rate limiter for an API and compare the trade-offs of token bucket versus sliding window step by step."
+    },
+    {
+      "category": "reasoning",
+      "difficulty": "hard",
+      "expected": [
+        "b-tree"
+      ],
+      "id": "hard-08",
+      "prompt": "Explain step by step why database indexes speed up reads but slow down writes, covering B-tree structure and page splits."
+    },
+    {
+      "category": "reasoning",
+      "difficulty": "hard",
+      "expected": [
+        "n log n"
+      ],
+      "id": "hard-09",
+      "prompt": "Derive step by step the time complexity of quicksort in the average and worst cases, and explain what causes the worst case."
+    },
+    {
+      "category": "maths",
+      "difficulty": "hard",
+      "expected": [
+        "x^3/3"
+      ],
+      "id": "hard-10",
+      "prompt": "Derive step by step the integral of x squared with respect to x, showing the power rule."
+    },
+    {
+      "category": "maths",
+      "difficulty": "hard",
+      "expected": [
+        "cos(x)"
+      ],
+      "id": "hard-11",
+      "prompt": "Derive step by step the derivative of sin(x) using the limit definition."
+    },
+    {
+      "category": "maths",
+      "difficulty": "hard",
+      "expected": [
+        "1/4"
+      ],
+      "id": "hard-12",
+      "prompt": "What is the probability of two heads in two fair coin tosses? Derive it step by step and give the answer as a fraction."
+    },
+    {
+      "category": "maths",
+      "difficulty": "hard",
+      "expected": [
+        "x = 5"
+      ],
+      "id": "hard-13",
+      "prompt": "Solve step by step the equation 3x + 7 = 22 and verify the solution by substitution."
+    },
+    {
+      "category": "maths",
+      "difficulty": "hard",
+      "expected": [
+        "= 2"
+      ],
+      "id": "hard-14",
+      "prompt": "Derive step by step the sum of the geometric series 1 + 1/2 + 1/4 + ... to infinity."
+    },
+    {
+      "category": "maths",
+      "difficulty": "hard",
+      "expected": [
+        "even"
+      ],
+      "id": "hard-15",
+      "prompt": "Prove step by step that the square root of 2 is irrational using contradiction and parity."
+    },
+    {
+      "category": "maths",
+      "difficulty": "hard",
+      "expected": [
+        "discriminant"
+      ],
+      "id": "hard-16",
+      "prompt": "Derive step by step the quadratic formula by completing the square on ax^2 + bx + c = 0."
+    },
+    {
+      "category": "maths",
+      "difficulty": "hard",
+      "expected": [
+        "1/6"
+      ],
+      "id": "hard-17",
+      "prompt": "What is the probability of rolling a total of 7 with two fair dice? Derive it step by step as a fraction."
+    },
+    {
+      "category": "coding",
+      "difficulty": "hard",
+      "expected": [
+        "reversed"
+      ],
+      "id": "hard-18",
+      "prompt": "Write a Python function that reverses a string without slicing, then debug-proof it step by step for empty input."
+    },
+    {
+      "category": "coding",
+      "difficulty": "hard",
+      "expected": [
+        "two pointers"
+      ],
+      "id": "hard-19",
+      "prompt": "Write a Python function to check whether a string is a palindrome, and analyse the algorithm complexity step by step."
+    },
+    {
+      "category": "coding",
+      "difficulty": "hard",
+      "expected": [
+        "zerodivision"
+      ],
+      "id": "hard-20",
+      "prompt": "Debug this code step by step and refactor it: ```python\ndef avg(xs):\n    return sum(xs) / len(xs)\n``` It crashes on empty lists."
+    },
+    {
+      "category": "coding",
+      "difficulty": "hard",
+      "expected": [
+        "having"
+      ],
+      "id": "hard-21",
+      "prompt": "Write a SQL query step by step that finds duplicate emails in a users table, and explain the GROUP BY logic."
+    },
+    {
+      "category": "coding",
+      "difficulty": "hard",
+      "expected": [
+        "mid"
+      ],
+      "id": "hard-22",
+      "prompt": "Implement binary search in Python and derive its complexity step by step, including the loop invariant."
+    },
+    {
+      "category": "coding",
+      "difficulty": "hard",
+      "expected": [
+        "lru_cache"
+      ],
+      "id": "hard-23",
+      "prompt": "Write a Python function for the Fibonacci sequence with memoization and compare the trade-offs step by step."
+    },
+    {
+      "category": "coding",
+      "difficulty": "hard",
+      "expected": [
+        "o(n)"
+      ],
+      "id": "hard-24",
+      "prompt": "Refactor this nested loop into a dictionary lookup and analyse the complexity improvement step by step: for a in xs: for b in ys: if a == b: print(a)"
+    },
+    {
+      "category": "coding",
+      "difficulty": "hard",
+      "expected": [
+        "counter"
+      ],
+      "id": "hard-25",
+      "prompt": "Write a Python function that counts word frequencies in a paragraph and explain the algorithm step by step."
+    }
+  ]
+}
