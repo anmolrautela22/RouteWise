@@ -169,6 +169,24 @@ saved, latency, model mix, and budget usage.
 
 ## Architecture
 
+```mermaid
+flowchart LR
+    App[Your app] -->|API key| Gateway[RouteWise gateway<br/>FastAPI]
+    Dashboard[Dashboard<br/>React + TypeScript] -->|admin token, if set| Gateway
+    Gateway --> Auth[Auth, rate limit,<br/>budget check]
+    Auth --> Cache{Exact or<br/>near-duplicate cache}
+    Cache -->|hit, free| App
+    Cache -->|miss| Router[Routing rules<br/>cheap or strong tier]
+    Router --> Cheap[Cheap model]
+    Router --> Strong[Strong model]
+    Cheap -.->|error or rate limit| Fallback[Fallback model<br/>in the same tier]
+    Strong -.->|error or rate limit| Fallback
+    Gateway --> DB[(PostgreSQL<br/>projects, keys, pricing,<br/>request log, evaluations)]
+    Gateway -.-> Redis[(Redis cache,<br/>optional)]
+    Worker[Evaluation worker] --> DB
+    Gateway -->|budget alerts| Webhook[Your webhook]
+```
+
 - `frontend/` — React + TypeScript (strict) dashboard built with Vite.
 - `backend/` — FastAPI gateway: auth, validation, routing, provider calls,
   caching, request logging, dashboard aggregates.
@@ -182,6 +200,31 @@ saved, latency, model mix, and budget usage.
 - `scripts/` — seed demo traffic, seed large request volumes,
   benchmark the dashboard queries, and load test a running gateway.
 - `examples/` — dependency-free Python and JavaScript clients.
+
+## How routing decides
+
+Routing is a small set of transparent rules, not a black box. Each
+prompt earns points: a long prompt (over 600 characters by default)
+scores 2, a medium one (over 240) scores 1, three or more questions
+score 1, and each strong signal — words like "prove", "debug",
+"algorithm", or "step by step", a code block, or code content —
+scores 2. At 2 points or more the request goes to the strong tier;
+below that it goes to the cheap tier. Words on the cheap list pull
+points back, so borderline prompts can be nudged down.
+
+Every decision is logged with its reason in plain words, for example
+"strong model: long prompt, strong keyword 'debug'". The thresholds
+and keyword lists are editable from the dashboard's Routing rules
+panel (or `GET`/`PATCH /settings/routing`) and apply to new requests
+right away. Callers can also skip the rules entirely with
+`"tier": "cheap"` or `"tier": "strong"`, and the OpenAI-compatible
+endpoint accepts a catalogue model name to pin one model.
+
+Before routing even runs, the gateway checks the API key, the rate
+limit, and the project budget, then looks in the exact-prompt and
+near-duplicate caches. A cache hit answers free and never reaches a
+provider. If the chosen provider errors, the next model in the tier
+answers and the log records the fallback chain.
 
 ## Run with Docker
 
@@ -215,6 +258,48 @@ npm run dev
 
 Open http://localhost:5173. Without Docker the backend uses a local SQLite
 file and an in-memory cache, in mock mode, so no keys are needed.
+
+## Deploy on Render
+
+`render.yaml` describes the whole setup: a PostgreSQL database, the
+backend web service, the static frontend, and an optional evaluation
+worker. The backend runs its database migrations on every start, so
+there is no separate migration step.
+
+1. Push this repo to GitHub, then in Render choose **New → Blueprint**
+   and select the repository. Render reads `render.yaml` and shows
+   the services it will create.
+2. For a fully free demo, delete the `routewise-worker` service from
+   the list before applying (background workers are not on Render's
+   free tier). The backend already sets `EVAL_INLINE=1`, so
+   evaluations run inside the gateway instead. Keep the worker only
+   if you want it on a paid plan.
+3. Apply the blueprint and wait for the first deploy. The demo runs
+   in mock mode (`ROUTEWISE_MOCK=1`): deterministic placeholder
+   answers, no provider keys, nothing billed.
+4. Set the two URLs Render could not know in advance. On the backend
+   service, set `CORS_ORIGINS` to the frontend URL (for example
+   `https://routewise-frontend.onrender.com`). On the frontend
+   service, set `VITE_API_URL` to the backend URL (for example
+   `https://routewise-backend.onrender.com`) and redeploy the
+   frontend, because that value is baked in at build time.
+5. Set `ADMIN_TOKEN` on the backend to a long random value before
+   sharing the link. Without it, anyone who finds the URL can open
+   the dashboard, create projects, and read the request log. The
+   dashboard asks for the token once per browser tab.
+6. Open the frontend URL, enter the admin token, and create a demo
+   project. `GET /health` on the backend confirms it is up, and
+   `GET /health/ready` checks the database too.
+
+To answer with real models instead of mocks, set `GROQ_API_KEY`
+and/or `GEMINI_API_KEY` in the Render dashboard (backend, and the
+worker too if you kept it), then set `ROUTEWISE_MOCK=0` and redeploy.
+Keys belong only in Render's environment settings, never in the repo.
+Keep the admin token set and the per-project budgets small: a public
+gateway with real keys spends real money, and free web services
+sleep when idle, so the first request after a quiet spell is slow.
+Render's free PostgreSQL also has size and expiry limits; check the
+current terms before trusting it with anything beyond a demo.
 
 ## Use the API
 
@@ -328,6 +413,30 @@ cd ..\frontend
 npm run build
 ```
 
+## Security notes
+
+- Project API keys are shown once at creation or rotation and stored
+  only as hashes. Revoking or rotating a key stops the old one
+  immediately. Treat a leaked key like a leaked password: rotate it.
+- Set `ADMIN_TOKEN` on any deploy other people can reach. It guards
+  the dashboard, project and key management, the request log, and
+  evaluations. Chat endpoints always need a project API key, and
+  budgets plus rate limits bound what a leaked key can spend.
+- Provider keys (`GROQ_API_KEY`, `GEMINI_API_KEY`) belong only in
+  your local `.env` or your host's secret settings. Never commit
+  them, paste them into issues, or show them in screenshots. Use a
+  separate key for this project so it can be revoked on its own.
+- By default the request log stores full prompts and answers so the
+  detail view can show them. Set `LOG_PROMPTS=0` to keep text out of
+  the log, and protect database backups either way. Config export
+  deliberately leaves out keys, tokens, and webhook URLs.
+- Webhook URLs can carry secret tokens, so they are never written to
+  the delivery log or config exports. Only point budget alerts at
+  endpoints you control.
+- Costs are estimates from stored prices, and budget enforcement
+  works on those estimates. It is a guardrail, not a billing system;
+  set hard spending limits with your providers too.
+
 ## Honest limitations
 
 - Costs are **estimates** from stored list prices, not billing data. Free
@@ -394,3 +503,9 @@ npm run build
 - Purging is permanent and also removes the purged rows from spend and
   savings totals, since those are computed from the log. Export a CSV
   first if the history matters.
+
+## Licence and contributing
+
+RouteWise is MIT licensed; see [LICENSE](LICENSE). To work on it,
+see [CONTRIBUTING.md](CONTRIBUTING.md), and [CHANGELOG.md](CHANGELOG.md)
+for what changed in each release.

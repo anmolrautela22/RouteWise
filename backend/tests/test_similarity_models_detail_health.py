@@ -222,4 +222,4 @@ def test_health_ready_reports_state_without_secrets(client, project):
 def test_health_stays_light(client):
     body = client.get("/health").json()
     assert body["status"] == "ok"
-    assert body["version"] == "0.9.0"
+    assert body["version"] == "1.0.0"

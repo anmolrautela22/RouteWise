@@ -146,7 +146,7 @@ def test_monthly_alerts_rearm_when_month_rolls_over(client, monkeypatch):
 
 def test_openapi_has_tags_summaries_and_examples(client):
     spec = client.get("/openapi.json").json()
-    assert spec["info"]["version"] == "0.9.0"
+    assert spec["info"]["version"] == "1.0.0"
     tag_names = {tag["name"] for tag in spec["tags"]}
     assert {"Chat", "Projects", "Models", "Dashboard", "Requests",
             "Evaluations", "Settings", "Admin", "Health"} <= tag_names

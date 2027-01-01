@@ -80,7 +80,7 @@ OPENAPI_TAGS = [
 
 app = FastAPI(
     title="RouteWise",
-    version="0.9.0",
+    version="1.0.0",
     lifespan=lifespan,
     description=(
         "A cost-aware model router. Simple requests go to cheap models, "
@@ -153,7 +153,7 @@ ADMIN = [Depends(require_admin)]
 @app.get("/health", tags=["Health"], summary="Liveness check")
 def health():
     """Lightweight liveness probe for uptime checks."""
-    return {"status": "ok", "version": "0.9.0", "mock_mode": settings.mock_mode,
+    return {"status": "ok", "version": "1.0.0", "mock_mode": settings.mock_mode,
             "log_prompts": settings.log_prompts,
             "database": "postgresql" if settings.database_url.startswith("postgres") else "sqlite"}
 
@@ -180,7 +180,7 @@ def health_ready(db: Session = Depends(get_db)):
                                    "cooldown_remaining_seconds": 0.0})
     return {
         "status": "ready" if database_ok else "not_ready",
-        "version": "0.9.0",
+        "version": "1.0.0",
         "mock_mode": settings.mock_mode,
         "database": {
             "kind": "postgresql" if settings.database_url.startswith("postgres") else "sqlite",
