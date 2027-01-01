@@ -1,8 +1,12 @@
+import csv
 import hashlib
+import io
 import math
 import time
+import uuid
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Query
+from fastapi.responses import StreamingResponse
 from fastapi.middleware.cors import CORSMiddleware
 from sqlalchemy import case, func
 from sqlalchemy.orm import Session
@@ -17,7 +21,8 @@ from .providers import ProviderError, call_model
 from .ratelimit import limiter
 from .webhooks import crossed_thresholds, send_budget_alert
 from .routing import classify, estimate_tokens
-from .schemas import ChatRequest, ChatResponse, ProjectCreate, ProjectCreated, ProjectOut
+from .schemas import (ApiKeyOut, ApiKeyRotated, ChatRequest, ChatResponse,
+                      OpenAIChatRequest, ProjectCreate, ProjectCreated, ProjectOut)
 from .security import generate_api_key, hash_api_key
 
 from contextlib import asynccontextmanager
@@ -34,7 +39,7 @@ async def lifespan(_app):
     yield
 
 
-app = FastAPI(title="RouteWise", version="0.3.0", lifespan=lifespan)
+app = FastAPI(title="RouteWise", version="0.4.0", lifespan=lifespan)
 app.add_middleware(CORSMiddleware, allow_origins=settings.cors_origins,
                    allow_methods=["*"], allow_headers=["*"])
 
@@ -55,7 +60,7 @@ def project_out(db, project):
 
 @app.get("/health")
 def health():
-    return {"status": "ok", "version": "0.3.0", "mock_mode": settings.mock_mode,
+    return {"status": "ok", "version": "0.4.0", "mock_mode": settings.mock_mode,
             "database": "postgresql" if settings.database_url.startswith("postgres") else "sqlite"}
 
 
@@ -83,6 +88,64 @@ def create_project(payload: ProjectCreate, db: Session = Depends(get_db)):
 @app.get("/projects", response_model=list[ProjectOut])
 def list_projects(db: Session = Depends(get_db)):
     return [project_out(db, p) for p in db.query(Project).order_by(Project.id).all()]
+
+
+def api_key_out(key):
+    return {"id": key.id, "project_id": key.project_id,
+            "masked_key": f"{key.key_prefix}…",
+            "revoked": key.revoked,
+            "created_at": key.created_at.isoformat() if key.created_at else None}
+
+
+def _project_or_404(db, project_id):
+    project = db.query(Project).filter_by(id=project_id).first()
+    if project is None:
+        raise HTTPException(404, f"No project with id {project_id}.")
+    return project
+
+
+def _key_or_404(db, project_id, key_id):
+    key = (db.query(ApiKey)
+           .filter_by(id=key_id, project_id=project_id).first())
+    if key is None:
+        raise HTTPException(404, f"No API key {key_id} on project {project_id}.")
+    return key
+
+
+@app.get("/projects/{project_id}/keys", response_model=list[ApiKeyOut])
+def list_project_keys(project_id: int, db: Session = Depends(get_db)):
+    _project_or_404(db, project_id)
+    keys = (db.query(ApiKey).filter_by(project_id=project_id)
+            .order_by(ApiKey.id).all())
+    return [api_key_out(key) for key in keys]
+
+
+@app.post("/projects/{project_id}/keys/{key_id}/revoke", response_model=ApiKeyOut)
+def revoke_project_key(project_id: int, key_id: int,
+                       db: Session = Depends(get_db)):
+    _project_or_404(db, project_id)
+    key = _key_or_404(db, project_id, key_id)
+    key.revoked = True
+    db.commit()
+    return api_key_out(key)
+
+
+@app.post("/projects/{project_id}/keys/{key_id}/rotate",
+          response_model=ApiKeyRotated)
+def rotate_project_key(project_id: int, key_id: int,
+                       db: Session = Depends(get_db)):
+    """Revoke the old key and issue a replacement, shown once."""
+    _project_or_404(db, project_id)
+    old_key = _key_or_404(db, project_id, key_id)
+    old_key.revoked = True
+    raw_key = generate_api_key()
+    new_key = ApiKey(project_id=project_id, key_hash=hash_api_key(raw_key),
+                     key_prefix=raw_key[:11])
+    db.add(new_key)
+    db.commit()
+    db.refresh(new_key)
+    return {"api_key": raw_key, "key": api_key_out(new_key),
+            "revoked_key_id": old_key.id}
 
 
 def authenticate(db, authorization):
@@ -144,11 +207,10 @@ def maybe_send_budget_alerts(db, project, spent_before, spent_after):
             db.commit()
 
 
-@app.post("/v1/chat", response_model=ChatResponse)
-def chat(payload: ChatRequest, authorization: str | None = Header(default=None),
-         db: Session = Depends(get_db)):
+def execute_chat(db, project, api_key, prompt, tier_request, max_tokens,
+                 forced_model=None):
+    """Shared routing core for /v1/chat and /v1/chat/completions."""
     started = time.perf_counter()
-    project, api_key = authenticate(db, authorization)
     allowed, retry_after = limiter.check(api_key.id, settings.rate_limit_per_minute)
     if not allowed:
         raise HTTPException(
@@ -156,22 +218,26 @@ def chat(payload: ChatRequest, authorization: str | None = Header(default=None),
             f"Rate limit exceeded: {settings.rate_limit_per_minute} requests "
             f"per minute for this API key. Retry in {retry_after:.0f}s.",
             headers={"Retry-After": str(max(1, round(retry_after)))})
-    prompt = payload.prompt.strip()
+    prompt = prompt.strip()
     if not prompt:
         raise HTTPException(422, "Prompt must not be empty.")
     if len(prompt) > settings.max_prompt_chars:
         raise HTTPException(422, f"Prompt exceeds {settings.max_prompt_chars} characters.")
     prompt_hash = hashlib.sha256(prompt.encode()).hexdigest()
     preview = " ".join(prompt.split())[:200]
-    if payload.tier == "auto":
+    if forced_model is not None:
+        tier = forced_model.tier
+        reason = f"{tier} model: {forced_model.name} requested by caller"
+    elif tier_request == "auto":
         tier, reason = classify(prompt)
     else:
-        tier = payload.tier
+        tier = tier_request
         reason = f"{tier} model: tier override requested by caller"
+    cache_scope = forced_model.name if forced_model else tier_request
     premium = premium_model(db)
     premium_pricing = latest_pricing(db, premium.id) if premium else None
 
-    cached = cache.get(cache_key(project.id, prompt, payload.tier))
+    cached = cache.get(cache_key(project.id, prompt, cache_scope))
     if cached:
         latency = (time.perf_counter() - started) * 1000
         log_request(db, project_id=project.id, model_id=cached["model_id"],
@@ -183,12 +249,12 @@ def chat(payload: ChatRequest, authorization: str | None = Header(default=None),
         return {**cached["response"], "cache_hit": True, "estimated_cost_usd": 0.0,
                 "latency_ms": round(latency, 2)}
 
-    candidates = models_for_tier(db, tier)
+    candidates = [forced_model] if forced_model else models_for_tier(db, tier)
     if not candidates:
         raise HTTPException(503, f"No models configured for tier {tier}.")
     input_estimate = estimate_tokens(prompt)
     worst_case = max(estimate_cost(latest_pricing(db, m.id), input_estimate,
-                                   payload.max_tokens) for m in candidates)
+                                   max_tokens) for m in candidates)
     spent = project_spent(db, project.id)
     if spent + worst_case > project.budget_usd:
         raise HTTPException(402, f"Project budget exceeded: spent ${spent:.6f} of "
@@ -200,7 +266,7 @@ def chat(payload: ChatRequest, authorization: str | None = Header(default=None),
         provider = db.query(Provider).filter_by(id=model.provider_id).first()
         try:
             answer, input_tokens, output_tokens = call_model(
-                provider.name, model.name, prompt, payload.max_tokens, attempt=attempt)
+                provider.name, model.name, prompt, max_tokens, attempt=attempt)
         except ProviderError as exc:
             errors.append(f"{model.name}: {exc}")
             continue
@@ -219,7 +285,7 @@ def chat(payload: ChatRequest, authorization: str | None = Header(default=None),
                     cache_hit=False, input_tokens=input_tokens, output_tokens=output_tokens,
                     estimated_cost_usd=cost, premium_cost_usd=premium_cost,
                     latency_ms=latency, error="; ".join(errors) or None)
-        cache.set(cache_key(project.id, prompt, payload.tier),
+        cache.set(cache_key(project.id, prompt, cache_scope),
                   {"model_id": model.id, "input_tokens": input_tokens,
                    "output_tokens": output_tokens, "response": response})
         maybe_send_budget_alerts(db, project, spent, spent + cost)
@@ -232,6 +298,81 @@ def chat(payload: ChatRequest, authorization: str | None = Header(default=None),
                 estimated_cost_usd=0.0, premium_cost_usd=0.0, latency_ms=latency,
                 error="; ".join(errors))
     raise HTTPException(502, "All providers failed: " + "; ".join(errors))
+
+
+@app.post("/v1/chat", response_model=ChatResponse)
+def chat(payload: ChatRequest, authorization: str | None = Header(default=None),
+         db: Session = Depends(get_db)):
+    project, api_key = authenticate(db, authorization)
+    return execute_chat(db, project, api_key, payload.prompt, payload.tier,
+                        payload.max_tokens)
+
+
+def _message_text(content):
+    if isinstance(content, str):
+        return content
+    parts = [part.get("text", "") for part in content
+             if isinstance(part, dict) and part.get("type") in (None, "text")]
+    return " ".join(part for part in parts if part)
+
+
+@app.post("/v1/chat/completions")
+def chat_completions(payload: OpenAIChatRequest,
+                     authorization: str | None = Header(default=None),
+                     db: Session = Depends(get_db)):
+    """OpenAI-compatible chat completions, routed by RouteWise.
+
+    model="auto" lets the complexity rules decide, "cheap"/"strong" pin a
+    tier, and a catalogue model name pins that model. The reply keeps the
+    OpenAI shape; routing details ride along in a "routewise" field.
+    """
+    project, api_key = authenticate(db, authorization)
+    turns = [(m.role, _message_text(m.content).strip()) for m in payload.messages]
+    turns = [(role, text) for role, text in turns if text]
+    if not turns:
+        raise HTTPException(422, "messages must contain some text.")
+    prompt = (turns[0][1] if len(turns) == 1
+              else "\n".join(f"{role}: {text}" for role, text in turns))
+    requested = payload.model.strip()
+    forced_model = None
+    tier_request = "auto"
+    if requested in ("auto", "cheap", "strong"):
+        tier_request = requested
+    else:
+        forced_model = db.query(Model).filter_by(name=requested).first()
+        if forced_model is None:
+            names = [m.name for m in db.query(Model).order_by(Model.name).all()]
+            raise HTTPException(
+                422, f"Unknown model '{requested}'. Use auto, cheap, strong, "
+                     f"or one of: {', '.join(names)}.")
+    result = execute_chat(db, project, api_key, prompt, tier_request,
+                          payload.max_tokens or 256, forced_model=forced_model)
+    return {
+        "id": f"chatcmpl-{uuid.uuid4().hex[:24]}",
+        "object": "chat.completion",
+        "created": int(time.time()),
+        "model": result["model"],
+        "choices": [{
+            "index": 0,
+            "message": {"role": "assistant", "content": result["answer"]},
+            "finish_reason": "stop",
+        }],
+        "usage": {
+            "prompt_tokens": result["input_tokens"],
+            "completion_tokens": result["output_tokens"],
+            "total_tokens": result["input_tokens"] + result["output_tokens"],
+        },
+        "routewise": {
+            "requested_model": requested,
+            "provider": result["provider"],
+            "tier": result["tier"],
+            "routing_reason": result["routing_reason"],
+            "cache_hit": result["cache_hit"],
+            "estimated_cost_usd": result["estimated_cost_usd"],
+            "latency_ms": result["latency_ms"],
+            "mock": result["mock"],
+        },
+    }
 
 
 def latency_percentile(db, pct):
@@ -304,11 +445,8 @@ def dashboard_summary(db: Session = Depends(get_db)):
     }
 
 
-@app.get("/requests")
-def list_requests(q: str = "", status: str = "", model: str = "",
-                  project_id: int | None = None,
-                  page: int = Query(1, ge=1), page_size: int = Query(20, ge=1, le=100),
-                  db: Session = Depends(get_db)):
+
+def filtered_requests_query(db, q="", status="", model="", project_id=None):
     query = (db.query(RequestLog, Model.name, Project.name)
              .outerjoin(Model, RequestLog.model_id == Model.id)
              .join(Project, RequestLog.project_id == Project.id))
@@ -320,6 +458,14 @@ def list_requests(q: str = "", status: str = "", model: str = "",
         query = query.filter(Model.name == model)
     if project_id is not None:
         query = query.filter(RequestLog.project_id == project_id)
+    return query
+
+@app.get("/requests")
+def list_requests(q: str = "", status: str = "", model: str = "",
+                  project_id: int | None = None,
+                  page: int = Query(1, ge=1), page_size: int = Query(20, ge=1, le=100),
+                  db: Session = Depends(get_db)):
+    query = filtered_requests_query(db, q, status, model, project_id)
     total = query.count()
     rows = (query.order_by(RequestLog.created_at.desc(), RequestLog.id.desc())
             .offset((page - 1) * page_size).limit(page_size).all())
@@ -335,6 +481,47 @@ def list_requests(q: str = "", status: str = "", model: str = "",
     return {"items": items, "total": total, "page": page, "page_size": page_size,
             "pages": math.ceil(total / page_size) if total else 0}
 
+
+
+CSV_COLUMNS = ["id", "created_at", "project", "model", "status", "cache_hit",
+               "prompt_preview", "routing_reason", "input_tokens",
+               "output_tokens", "estimated_cost_usd", "premium_cost_usd",
+               "latency_ms", "error"]
+
+
+def _csv_safe(value):
+    """Neutralise spreadsheet formula injection in text cells."""
+    text = "" if value is None else str(value)
+    if text[:1] in ("=", "+", "-", "@", "\t", "\r"):
+        return "'" + text
+    return text
+
+
+@app.get("/requests/export.csv")
+def export_requests_csv(q: str = "", status: str = "", model: str = "",
+                        project_id: int | None = None,
+                        limit: int = Query(10000, ge=1, le=50000),
+                        db: Session = Depends(get_db)):
+    rows = (filtered_requests_query(db, q, status, model, project_id)
+            .order_by(RequestLog.created_at.desc(), RequestLog.id.desc())
+            .limit(limit).all())
+    buffer = io.StringIO()
+    writer = csv.writer(buffer)
+    writer.writerow(CSV_COLUMNS)
+    for r, model_name, project_name in rows:
+        writer.writerow([
+            r.id,
+            r.created_at.isoformat() if r.created_at else "",
+            _csv_safe(project_name), _csv_safe(model_name), r.status,
+            str(r.cache_hit).lower(), _csv_safe(r.prompt_preview),
+            _csv_safe(r.routing_reason), r.input_tokens, r.output_tokens,
+            f"{r.estimated_cost_usd:.8f}", f"{r.premium_cost_usd:.8f}",
+            f"{r.latency_ms:.2f}", _csv_safe(r.error),
+        ])
+    return StreamingResponse(
+        iter([buffer.getvalue()]), media_type="text/csv",
+        headers={"Content-Disposition":
+                 'attachment; filename="routewise-requests.csv"'})
 
 @app.post("/evals/run", status_code=202)
 def start_eval(db: Session = Depends(get_db)):

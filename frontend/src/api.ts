@@ -93,6 +93,20 @@ export interface EvalRun {
   categories: EvalCategory[];
 }
 
+export interface ApiKeyInfo {
+  id: number;
+  project_id: number;
+  masked_key: string;
+  revoked: boolean;
+  created_at: string | null;
+}
+
+export interface RotatedKey {
+  api_key: string;
+  key: ApiKeyInfo;
+  revoked_key_id: number;
+}
+
 export interface EvalList {
   runs: EvalRun[];
   mock_mode: boolean;
@@ -133,6 +147,18 @@ export const api = {
       headers: { Authorization: `Bearer ${apiKey}` },
       body: JSON.stringify({ prompt, max_tokens: 256, tier }),
     }),
+  keys: (projectId: number) => request<ApiKeyInfo[]>(`/projects/${projectId}/keys`),
+  revokeKey: (projectId: number, keyId: number) =>
+    request<ApiKeyInfo>(`/projects/${projectId}/keys/${keyId}/revoke`, { method: "POST" }),
+  rotateKey: (projectId: number, keyId: number) =>
+    request<RotatedKey>(`/projects/${projectId}/keys/${keyId}/rotate`, { method: "POST" }),
+  exportCsvUrl: (params: { q?: string; status?: string }) => {
+    const query = new URLSearchParams();
+    if (params.q) query.set("q", params.q);
+    if (params.status) query.set("status", params.status);
+    const suffix = query.toString();
+    return `${API_URL}/requests/export.csv${suffix ? `?${suffix}` : ""}`;
+  },
   evals: () => request<EvalList>("/evals"),
   runEvals: () => request<EvalList>("/evals/run", { method: "POST" }),
 };

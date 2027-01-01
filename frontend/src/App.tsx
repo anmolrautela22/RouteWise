@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from "react";
 import {
   api,
+  type ApiKeyInfo,
   type ChatResponse,
   type DashboardSummary,
   type EvalRun,
@@ -21,6 +22,11 @@ export default function App() {
   const [tier, setTier] = useState<"auto" | "cheap" | "strong">("auto");
   const [chatResult, setChatResult] = useState<ChatResponse | null>(null);
   const [evalRuns, setEvalRuns] = useState<EvalRun[]>([]);
+  const [keyProjectId, setKeyProjectId] = useState<number | null>(
+    () => Number(localStorage.getItem("routewise_project_id")) || null,
+  );
+  const [projectKeys, setProjectKeys] = useState<ApiKeyInfo[]>([]);
+  const [newKey, setNewKey] = useState("");
   const [busy, setBusy] = useState(false);
 
   const refresh = useCallback(async () => {
@@ -43,12 +49,26 @@ export default function App() {
     void refresh();
   }, [refresh]);
 
+  const loadKeys = useCallback(async (projectId: number) => {
+    try {
+      setProjectKeys(await api.keys(projectId));
+    } catch {
+      setProjectKeys([]);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (keyProjectId) void loadKeys(keyProjectId);
+  }, [keyProjectId, loadKeys, summary?.total_requests]);
+
   async function createDemoProject() {
     setBusy(true);
     try {
       const project = await api.createProject("demo", 1.0);
       setApiKey(project.api_key);
       localStorage.setItem("routewise_key", project.api_key);
+      setKeyProjectId(project.id);
+      localStorage.setItem("routewise_project_id", String(project.id));
       await refresh();
     } catch (err) {
       setError(err instanceof Error ? err.message : "Could not create a project.");
@@ -68,6 +88,38 @@ export default function App() {
       await refresh();
     } catch (err) {
       setError(err instanceof Error ? err.message : "Chat request failed.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function revokeKey(keyId: number) {
+    if (!keyProjectId) return;
+    setBusy(true);
+    try {
+      await api.revokeKey(keyProjectId, keyId);
+      await loadKeys(keyProjectId);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Could not revoke that key.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function rotateKey(key: ApiKeyInfo) {
+    if (!keyProjectId) return;
+    setBusy(true);
+    try {
+      const rotated = await api.rotateKey(keyProjectId, key.id);
+      setNewKey(rotated.api_key);
+      // If the rotated key was the one this browser uses, swap it in.
+      if (apiKey && key.masked_key.startsWith(apiKey.slice(0, 11))) {
+        setApiKey(rotated.api_key);
+        localStorage.setItem("routewise_key", rotated.api_key);
+      }
+      await loadKeys(keyProjectId);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Could not rotate that key.");
     } finally {
       setBusy(false);
     }
@@ -231,6 +283,62 @@ export default function App() {
         )}
       </section>
 
+      <section className="panel" style={{ marginBottom: 14 }}>
+        <h2>API keys</h2>
+        <p className="muted">
+          Keys are shown masked. Rotating issues a replacement and stops the
+          old key immediately; the new key is shown once.
+        </p>
+        <select
+          value={keyProjectId ?? ""}
+          aria-label="Project for API keys"
+          onChange={(e) => {
+            const id = Number(e.target.value) || null;
+            setKeyProjectId(id);
+            setNewKey("");
+            if (id) localStorage.setItem("routewise_project_id", String(id));
+          }}
+        >
+          <option value="">Choose a project</option>
+          {(summary?.spend_by_project ?? []).map((project) => (
+            <option key={project.id} value={project.id}>{project.name}</option>
+          ))}
+        </select>
+        {newKey && (
+          <div className="result">
+            <p className="muted">New key, shown once. Copy it now:</p>
+            <p><code>{newKey}</code></p>
+          </div>
+        )}
+        {keyProjectId && (
+          <table>
+            <thead>
+              <tr><th>Key</th><th>Status</th><th>Created</th><th></th></tr>
+            </thead>
+            <tbody>
+              {projectKeys.map((key) => (
+                <tr key={key.id}>
+                  <td><code>{key.masked_key}</code></td>
+                  <td>{key.revoked ? "Revoked" : "Active"}</td>
+                  <td>{key.created_at ? new Date(key.created_at).toLocaleString() : "—"}</td>
+                  <td>
+                    {!key.revoked && (
+                      <>
+                        <button disabled={busy} onClick={() => rotateKey(key)}>Rotate</button>{" "}
+                        <button disabled={busy} onClick={() => revokeKey(key.id)}>Revoke</button>
+                      </>
+                    )}
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        )}
+        {keyProjectId && projectKeys.length === 0 && (
+          <p className="muted">No keys on this project yet.</p>
+        )}
+      </section>
+
       <section className="panel">
         <h2>Requests</h2>
         <div className="filters">
@@ -243,6 +351,13 @@ export default function App() {
             <option value="error">Error</option>
           </select>
         </div>
+        <p>
+          <a className="button-link" href={api.exportCsvUrl({ q: search, status })}
+             download="routewise-requests.csv">
+            Download CSV
+          </a>
+          <span className="muted"> Exports the current search and status filter.</span>
+        </p>
         <table>
           <thead>
             <tr><th>Prompt</th><th>Model</th><th>Status</th><th>Tokens</th><th>Est. cost</th><th>Latency</th><th>Why this model</th></tr>

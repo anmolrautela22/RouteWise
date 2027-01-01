@@ -39,6 +39,22 @@ saved, latency, model mix, and budget usage.
   send `"tier": "cheap"` or `"tier": "strong"`; the default `"auto"`
   lets the complexity rules decide. The override is logged as the
   routing reason, and cached answers are kept per tier.
+- **OpenAI-compatible endpoint.** `POST /v1/chat/completions` accepts
+  the usual `model`/`messages`/`max_tokens` payload, so tools built for
+  the OpenAI API can point at RouteWise. `model` can be `"auto"`,
+  `"cheap"`, `"strong"`, or a catalogue model name to pin that model.
+  Replies keep the OpenAI shape, with routing details in a `routewise`
+  field.
+- **Key management.** List a project's keys masked, revoke one, or
+  rotate one: rotation issues a replacement shown once and stops the
+  old key immediately. The dashboard has controls for all three.
+- **CSV export.** Download the request log with the current search and
+  status filters from the dashboard, or `GET /requests/export.csv`.
+- **Provider retries.** Real provider calls time out after
+  `PROVIDER_TIMEOUT_SECONDS` (30 by default) and retry once after
+  `PROVIDER_RETRY_BACKOFF_SECONDS` on timeouts, network errors, rate
+  limits, and provider 5xx replies. Bad requests fail immediately, and
+  tier fallback still applies after that.
 - **Budget alerts.** Give a project a `webhook_url` and RouteWise POSTs
   a small JSON alert when estimated spend crosses 80% and 100% of its
   budget, once per threshold. A failing webhook never breaks a chat
@@ -104,6 +120,22 @@ Send a chat request through the router:
 
 ```powershell
 curl -X POST http://localhost:8000/v1/chat -H "Authorization: Bearer <your-key>" -H "Content-Type: application/json" -d "{\"prompt\":\"Say hello in one line.\"}"
+```
+
+Or use the OpenAI-compatible endpoint. `model` accepts `auto`, `cheap`,
+`strong`, or a catalogue model name such as `llama-3.3-70b-versatile`:
+
+```powershell
+curl -X POST http://localhost:8000/v1/chat/completions -H "Authorization: Bearer <your-key>" -H "Content-Type: application/json" -d "{\"model\":\"auto\",\"messages\":[{\"role\":\"user\",\"content\":\"Say hello in one line.\"}]}"
+```
+
+Manage keys and export the log:
+
+```powershell
+curl http://localhost:8000/projects/1/keys
+curl -X POST http://localhost:8000/projects/1/keys/1/rotate
+curl -X POST http://localhost:8000/projects/1/keys/1/revoke
+curl "http://localhost:8000/requests/export.csv?status=success" -o routewise-requests.csv
 ```
 
 ## Evaluations
@@ -178,3 +210,9 @@ npm run build
   deploy would move it to Redis, where the prompt cache already lives.
 - Budget alerts fire on estimated spend, so they inherit the pricing
   estimate caveat above.
+- The OpenAI-compatible endpoint covers chat completions only: no
+  streaming, tools, or embeddings, and `temperature` is accepted but
+  ignored. Multi-turn messages are flattened into one prompt.
+- Dashboard and key-management endpoints have no login of their own;
+  they are built for local use. Put real authentication in front before
+  exposing them beyond your own machine.

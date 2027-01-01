@@ -1,4 +1,4 @@
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field, field_validator
 
@@ -49,3 +49,32 @@ class ChatResponse(BaseModel):
     estimated_cost_usd: float
     latency_ms: float
     mock: bool
+
+
+class ApiKeyOut(BaseModel):
+    id: int
+    project_id: int
+    masked_key: str  # prefix plus ellipsis; the full key is never returned again
+    revoked: bool
+    created_at: str | None = None
+
+
+class ApiKeyRotated(BaseModel):
+    api_key: str  # shown once; only its hash is stored
+    key: ApiKeyOut
+    revoked_key_id: int
+
+
+class OpenAIMessage(BaseModel):
+    role: str = Field(min_length=1, max_length=40)
+    # OpenAI allows a plain string or a list of content parts.
+    content: str | list[dict[str, Any]]
+
+
+class OpenAIChatRequest(BaseModel):
+    # "auto"/"cheap"/"strong" route by tier; a catalogue model name pins
+    # that model. Anything else is rejected with the valid choices listed.
+    model: str = Field(default="auto", min_length=1, max_length=120)
+    messages: list[OpenAIMessage] = Field(min_length=1, max_length=100)
+    max_tokens: int | None = Field(default=None, ge=1, le=1024)
+    temperature: float | None = None  # accepted for compatibility, not used

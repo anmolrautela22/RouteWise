@@ -29,6 +29,11 @@ class Settings:
     # Per-API-key chat rate limit, requests per rolling minute.
     # Set RATE_LIMIT_PER_MINUTE=0 to disable.
     rate_limit_per_minute = int(os.getenv("RATE_LIMIT_PER_MINUTE", "60"))
+    # Real-provider calls: per-attempt timeout and one retry after a
+    # short backoff on timeouts, network errors, 429s, and 5xx replies.
+    provider_timeout_seconds = float(os.getenv("PROVIDER_TIMEOUT_SECONDS", "30"))
+    provider_retry_backoff_seconds = float(
+        os.getenv("PROVIDER_RETRY_BACKOFF_SECONDS", "0.5"))
     cors_origins = [origin.strip() for origin in
                     os.getenv("CORS_ORIGINS", "http://localhost:5173").split(",")
                     if origin.strip()]
