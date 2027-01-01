@@ -5,8 +5,11 @@ import json
 from .config import settings
 
 
-def cache_key(project_id, prompt):
-    return "rw:chat:" + hashlib.sha256(f"{project_id}:{prompt}".encode()).hexdigest()
+def cache_key(project_id, prompt, tier="auto"):
+    # Tier is part of the key: a cheap-tier cached answer must never be
+    # served to a caller who explicitly asked for the strong tier.
+    return "rw:chat:" + hashlib.sha256(
+        f"{project_id}:{tier}:{prompt}".encode()).hexdigest()
 
 
 class MemoryCache:

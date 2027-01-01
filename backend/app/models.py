@@ -23,6 +23,11 @@ class Project(Base):
     name = Column(String(120), nullable=False)
     owner_id = Column(Integer, ForeignKey("users.id"), nullable=True)
     budget_usd = Column(Float, nullable=False, default=1.0)
+    webhook_url = Column(String(500), nullable=True)
+    # Set once each budget alert has been delivered, so crossing a
+    # threshold alerts once instead of on every later request.
+    budget_alert_80_sent = Column(Boolean, default=False, nullable=False)
+    budget_alert_100_sent = Column(Boolean, default=False, nullable=False)
     created_at = Column(DateTime(timezone=True), default=utcnow)
     api_keys = relationship("ApiKey", back_populates="project")
 

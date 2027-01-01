@@ -31,6 +31,18 @@ saved, latency, model mix, and budget usage.
 - **Quality checks.** A built-in evaluation set runs the same prompts
   through routed mode and premium-only mode and compares answer quality
   against estimated cost, so cheaper never quietly means worse.
+- **Rate limiting.** Each API key gets a request budget per minute
+  (60 by default, `RATE_LIMIT_PER_MINUTE` to change, 0 to disable).
+  Over the limit, the gateway answers 429 with a `Retry-After` header
+  instead of spending money.
+- **Tier override.** Callers who already know what a request needs can
+  send `"tier": "cheap"` or `"tier": "strong"`; the default `"auto"`
+  lets the complexity rules decide. The override is logged as the
+  routing reason, and cached answers are kept per tier.
+- **Budget alerts.** Give a project a `webhook_url` and RouteWise POSTs
+  a small JSON alert when estimated spend crosses 80% and 100% of its
+  budget, once per threshold. A failing webhook never breaks a chat
+  response.
 
 ## Architecture
 
@@ -94,6 +106,53 @@ Send a chat request through the router:
 curl -X POST http://localhost:8000/v1/chat -H "Authorization: Bearer <your-key>" -H "Content-Type: application/json" -d "{\"prompt\":\"Say hello in one line.\"}"
 ```
 
+## Evaluations
+
+Run one from the dashboard's Evaluations section, or directly:
+
+```powershell
+curl -X POST http://localhost:8000/evals/run
+curl http://localhost:8000/evals
+```
+
+Fifty fixed prompts (25 simple, 25 hard) run twice: once routed, once
+premium-only. An answer passes when it contains every expected keyword.
+`python scripts/seed_demo.py` also seeds demo traffic and one evaluation
+run so a fresh dashboard has data.
+
+## Results
+
+Measured locally on 1 January 2027, mock providers, SQLite, Python
+3.12.3 on a 4-core Linux sandbox. These numbers describe this setup,
+not a production deploy.
+
+Evaluation, 50 prompts, mock answers:
+
+| Mode | Passed | Quality | Estimated cost |
+| --- | --- | --- | --- |
+| Routed | 25/50 | 50% | $0.001245 |
+| Premium-only | 25/50 | 50% | $0.004311 |
+
+Routing cost about 71% less on estimated prices at the same mock
+quality. Mock answers are placeholders, so this proves the harness,
+routing, and cost accounting. A real quality claim needs real
+provider keys.
+
+Dashboard queries over 20,048 request rows (20,000 seeded synthetic
+rows plus 48 demo requests), 20 repeats each:
+
+| Query | p50 | p95 |
+| --- | --- | --- |
+| `GET /dashboard/summary` (all aggregates) | 58.26 ms | 80.06 ms |
+| Latency p95 percentile query | 12.88 ms | 19.17 ms |
+| `GET /requests` page 1, newest first | 5.66 ms | 6.31 ms |
+| `GET /requests` search filter | 10.83 ms | 14.72 ms |
+
+Reproduce with `python scripts/seed_requests.py --count 20000` then
+`python scripts/benchmark.py --repeat 20`. SQLite numbers do not
+predict PostgreSQL; they show the aggregate queries stay in SQL
+instead of loading the table into Python.
+
 ## Tests
 
 ```powershell
@@ -115,3 +174,7 @@ npm run build
   evaluation set exists to measure where they choose wrong.
 - API keys for real providers belong only in your local `.env` or deploy
   secrets, never in commits or screenshots.
+- Rate limiting is in-memory and per gateway process. A multi-instance
+  deploy would move it to Redis, where the prompt cache already lives.
+- Budget alerts fire on estimated spend, so they inherit the pricing
+  estimate caveat above.

@@ -26,6 +26,9 @@ class Settings:
     # end to end with no extra service. Set EVAL_INLINE=0 when the separate
     # worker service is running; it polls for queued eval runs instead.
     eval_inline = os.getenv("EVAL_INLINE", "1") != "0"
+    # Per-API-key chat rate limit, requests per rolling minute.
+    # Set RATE_LIMIT_PER_MINUTE=0 to disable.
+    rate_limit_per_minute = int(os.getenv("RATE_LIMIT_PER_MINUTE", "60"))
     cors_origins = [origin.strip() for origin in
                     os.getenv("CORS_ORIGINS", "http://localhost:5173").split(",")
                     if origin.strip()]

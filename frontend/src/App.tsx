@@ -18,6 +18,7 @@ export default function App() {
   const [error, setError] = useState("");
   const [apiKey, setApiKey] = useState(() => localStorage.getItem("routewise_key") ?? "");
   const [prompt, setPrompt] = useState("Say hello in one line.");
+  const [tier, setTier] = useState<"auto" | "cheap" | "strong">("auto");
   const [chatResult, setChatResult] = useState<ChatResponse | null>(null);
   const [evalRuns, setEvalRuns] = useState<EvalRun[]>([]);
   const [busy, setBusy] = useState(false);
@@ -63,7 +64,7 @@ export default function App() {
     }
     setBusy(true);
     try {
-      setChatResult(await api.chat(apiKey, prompt));
+      setChatResult(await api.chat(apiKey, prompt, tier));
       await refresh();
     } catch (err) {
       setError(err instanceof Error ? err.message : "Chat request failed.");
@@ -120,6 +121,12 @@ export default function App() {
           )}
           {apiKey && <p className="muted">Demo project key saved in this browser.</p>}
           <textarea value={prompt} onChange={(e) => setPrompt(e.target.value)} rows={4} />
+          <select value={tier} onChange={(e) => setTier(e.target.value as typeof tier)}
+                  aria-label="Model tier">
+            <option value="auto">Auto tier</option>
+            <option value="cheap">Cheap tier</option>
+            <option value="strong">Strong tier</option>
+          </select>
           <button onClick={sendChat} disabled={busy || !prompt.trim()}>Send through RouteWise</button>
           {chatResult && (
             <div className="result">

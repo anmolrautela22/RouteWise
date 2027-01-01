@@ -14,6 +14,8 @@ from .db import Base, SessionLocal, engine, get_db
 from .evals import create_eval_pair, execute_run, run_summary
 from .models import ApiKey, EvalRun, Model, Project, Provider, RequestLog, User
 from .providers import ProviderError, call_model
+from .ratelimit import limiter
+from .webhooks import crossed_thresholds, send_budget_alert
 from .routing import classify, estimate_tokens
 from .schemas import ChatRequest, ChatResponse, ProjectCreate, ProjectCreated, ProjectOut
 from .security import generate_api_key, hash_api_key
@@ -32,7 +34,7 @@ async def lifespan(_app):
     yield
 
 
-app = FastAPI(title="RouteWise", version="0.2.0", lifespan=lifespan)
+app = FastAPI(title="RouteWise", version="0.3.0", lifespan=lifespan)
 app.add_middleware(CORSMiddleware, allow_origins=settings.cors_origins,
                    allow_methods=["*"], allow_headers=["*"])
 
@@ -47,12 +49,13 @@ def project_out(db, project):
     spent = project_spent(db, project.id)
     return {"id": project.id, "name": project.name, "budget_usd": project.budget_usd,
             "spent_usd": round(spent, 8),
-            "budget_used_pct": round(100 * spent / project.budget_usd, 2) if project.budget_usd else 0.0}
+            "budget_used_pct": round(100 * spent / project.budget_usd, 2) if project.budget_usd else 0.0,
+            "webhook_url": project.webhook_url}
 
 
 @app.get("/health")
 def health():
-    return {"status": "ok", "version": "0.2.0", "mock_mode": settings.mock_mode,
+    return {"status": "ok", "version": "0.3.0", "mock_mode": settings.mock_mode,
             "database": "postgresql" if settings.database_url.startswith("postgres") else "sqlite"}
 
 
@@ -66,7 +69,8 @@ def create_project(payload: ProjectCreate, db: Session = Depends(get_db)):
             db.add(user)
             db.flush()
         owner_id = user.id
-    project = Project(name=payload.name, budget_usd=payload.budget_usd, owner_id=owner_id)
+    project = Project(name=payload.name, budget_usd=payload.budget_usd, owner_id=owner_id,
+                      webhook_url=payload.webhook_url)
     db.add(project)
     db.flush()
     raw_key = generate_api_key()
@@ -88,7 +92,7 @@ def authenticate(db, authorization):
                                      revoked=False).first()
     if key is None:
         raise HTTPException(401, "Invalid or revoked API key.")
-    return db.query(Project).filter_by(id=key.project_id).first()
+    return db.query(Project).filter_by(id=key.project_id).first(), key
 
 
 def models_for_tier(db, tier):
@@ -111,11 +115,47 @@ def log_request(db, **kwargs):
     return row
 
 
+def maybe_send_budget_alerts(db, project, spent_before, spent_after):
+    """Fire 80%/100% budget webhooks once each; never raise."""
+    if not project.webhook_url or not project.budget_usd:
+        return
+    before_pct = 100 * spent_before / project.budget_usd
+    after_pct = 100 * spent_after / project.budget_usd
+    for threshold in crossed_thresholds(before_pct, after_pct):
+        flag = f"budget_alert_{threshold}_sent"
+        if getattr(project, flag):
+            continue
+        payload = {
+            "event": "budget_threshold_crossed",
+            "project_id": project.id,
+            "project_name": project.name,
+            "threshold_pct": threshold,
+            "budget_usd": project.budget_usd,
+            "spent_usd": round(spent_after, 8),
+            "budget_used_pct": round(after_pct, 2),
+            "estimated": True,
+        }
+        try:
+            delivered = send_budget_alert(project.webhook_url, payload)
+        except Exception:
+            delivered = False
+        if delivered:
+            setattr(project, flag, True)
+            db.commit()
+
+
 @app.post("/v1/chat", response_model=ChatResponse)
 def chat(payload: ChatRequest, authorization: str | None = Header(default=None),
          db: Session = Depends(get_db)):
     started = time.perf_counter()
-    project = authenticate(db, authorization)
+    project, api_key = authenticate(db, authorization)
+    allowed, retry_after = limiter.check(api_key.id, settings.rate_limit_per_minute)
+    if not allowed:
+        raise HTTPException(
+            429,
+            f"Rate limit exceeded: {settings.rate_limit_per_minute} requests "
+            f"per minute for this API key. Retry in {retry_after:.0f}s.",
+            headers={"Retry-After": str(max(1, round(retry_after)))})
     prompt = payload.prompt.strip()
     if not prompt:
         raise HTTPException(422, "Prompt must not be empty.")
@@ -123,11 +163,15 @@ def chat(payload: ChatRequest, authorization: str | None = Header(default=None),
         raise HTTPException(422, f"Prompt exceeds {settings.max_prompt_chars} characters.")
     prompt_hash = hashlib.sha256(prompt.encode()).hexdigest()
     preview = " ".join(prompt.split())[:200]
-    tier, reason = classify(prompt)
+    if payload.tier == "auto":
+        tier, reason = classify(prompt)
+    else:
+        tier = payload.tier
+        reason = f"{tier} model: tier override requested by caller"
     premium = premium_model(db)
     premium_pricing = latest_pricing(db, premium.id) if premium else None
 
-    cached = cache.get(cache_key(project.id, prompt))
+    cached = cache.get(cache_key(project.id, prompt, payload.tier))
     if cached:
         latency = (time.perf_counter() - started) * 1000
         log_request(db, project_id=project.id, model_id=cached["model_id"],
@@ -175,9 +219,10 @@ def chat(payload: ChatRequest, authorization: str | None = Header(default=None),
                     cache_hit=False, input_tokens=input_tokens, output_tokens=output_tokens,
                     estimated_cost_usd=cost, premium_cost_usd=premium_cost,
                     latency_ms=latency, error="; ".join(errors) or None)
-        cache.set(cache_key(project.id, prompt),
+        cache.set(cache_key(project.id, prompt, payload.tier),
                   {"model_id": model.id, "input_tokens": input_tokens,
                    "output_tokens": output_tokens, "response": response})
+        maybe_send_budget_alerts(db, project, spent, spent + cost)
         return response
 
     latency = (time.perf_counter() - started) * 1000

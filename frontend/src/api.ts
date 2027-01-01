@@ -127,11 +127,11 @@ export const api = {
     if (params.status) query.set("status", params.status);
     return request<RequestPage>(`/requests?${query.toString()}`);
   },
-  chat: (apiKey: string, prompt: string) =>
+  chat: (apiKey: string, prompt: string, tier: "auto" | "cheap" | "strong" = "auto") =>
     request<ChatResponse>("/v1/chat", {
       method: "POST",
       headers: { Authorization: `Bearer ${apiKey}` },
-      body: JSON.stringify({ prompt, max_tokens: 256 }),
+      body: JSON.stringify({ prompt, max_tokens: 256, tier }),
     }),
   evals: () => request<EvalList>("/evals"),
   runEvals: () => request<EvalList>("/evals/run", { method: "POST" }),
