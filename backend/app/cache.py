@@ -13,6 +13,8 @@ def cache_key(project_id, prompt, tier="auto"):
 
 
 class MemoryCache:
+    mode = "memory"
+
     def __init__(self):
         self.store = {}
 
@@ -28,6 +30,8 @@ class MemoryCache:
 
 
 class RedisCache:
+    mode = "redis"
+
     def __init__(self, url):
         import redis
         self.client = redis.Redis.from_url(url, decode_responses=True,

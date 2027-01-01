@@ -40,3 +40,14 @@ code { word-break: break-all; }
 .daily-strong { background: #35bd84; }
 .daily-errors { background: #c93a4a; }
 .daily-label { color: #777; font-size: 11px; }
+.price-input { width: 110px; margin-bottom: 0; padding: 8px; }
+.row-disabled td { opacity: 0.55; }
+.row-clickable { cursor: pointer; }
+.row-clickable:hover td { background: #121212; }
+.drawer-backdrop { position: fixed; inset: 0; background: rgba(0, 0, 0, 0.72); z-index: 20; }
+.drawer { position: absolute; top: 0; right: 0; height: 100%; width: min(520px, 94vw); overflow-y: auto; background: #0d0d0d; border-left: 1px solid #2a2a2a; padding: 22px; }
+.drawer-head { display: flex; justify-content: space-between; align-items: center; gap: 12px; }
+.drawer-head h2 { margin: 0; }
+.drawer h3 { font-size: 13px; text-transform: uppercase; letter-spacing: 0.06em; color: #9a9a9a; margin: 22px 0 8px; }
+.drawer-text { white-space: pre-wrap; word-break: break-word; margin: 0; line-height: 1.55; }
+.drawer-chain { margin: 0; padding-left: 20px; line-height: 1.6; }

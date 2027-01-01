@@ -7,7 +7,8 @@ Apps that call AI models usually send every request to one expensive model,
 even simple ones like "summarise this in one line". RouteWise is a gateway
 that sits between an app and the model providers: it reads each request,
 routes simple work to a cheap fast model and hard work to a strong model,
-falls back automatically when a provider errors, caches repeat prompts,
+falls back automatically when a provider errors, caches repeat and
+near-duplicate prompts,
 enforces a budget per project, and shows a dashboard of estimated cost
 saved, latency, model mix, and budget usage.
 
@@ -22,6 +23,27 @@ saved, latency, model mix, and budget usage.
   next model in the tier answers, and the log says why.
 - **Exact-prompt cache.** Repeat prompts are served free from Redis (or an
   in-memory cache when Redis is not configured).
+- **Near-duplicate cache.** The same question asked again with the words
+  shuffled or a filler word added is also served free, when it is similar
+  enough to a recent prompt from the same project and tier. Similarity is
+  local TF-IDF cosine over recent prompts, no embeddings service and no
+  prompt leaving the gateway. The threshold defaults to a conservative
+  0.92 (`SIMILARITY_CACHE_THRESHOLD`), memory is capped
+  (`SIMILARITY_CACHE_MAX_ENTRIES`, oldest evicted first), and
+  `SIMILARITY_CACHE_ENABLED=0` turns it off. Hits are logged as
+  near-duplicate with their similarity score, so they are easy to audit.
+- **Model catalogue.** `GET /models` lists providers, tiers, estimated
+  prices, and which models are enabled. `PATCH /models/{id}` updates
+  prices (stored as a new pricing row, so past estimates keep the prices
+  they were made with) or disables a model; routing then skips it and
+  logs the skip. The dashboard has a Models panel for both.
+- **Request detail.** Click any request in the dashboard, or call
+  `GET /requests/{id}`, to see the full prompt and answer, the routing
+  reason, the fallback chain step by step, tokens, estimated cost, and
+  whether a cache served it.
+- **Readiness check.** `GET /health` stays light for uptime pings.
+  `GET /health/ready` also checks the database and reports the cache
+  mode and each provider's circuit state, without any secrets.
 - **Dashboard.** Estimated cost versus premium-only routing, latency
   p50/p95, model mix, budget usage, and a searchable, filterable,
   paginated request explorer.
@@ -255,3 +277,14 @@ npm run build
   where the prompt cache already lives.
 - Daily usage groups by UTC calendar day, so late-evening local
   traffic can land on the next day's bar.
+- The near-duplicate cache can, by design, return the answer to a
+  slightly different question. The 0.92 default only matches prompts
+  that are nearly the same words, but numbers, names, or a flipped
+  "not" can hide inside a high score. Keep the threshold high, audit
+  the logged similarity hits, or set `SIMILARITY_CACHE_ENABLED=0` for
+  traffic where a near answer is worse than a paid one. It is also
+  in-memory per gateway process, so it starts empty on restart and is
+  not shared between instances.
+- Full prompts and answers are stored in the request log so the detail
+  view can show them. Treat the database as containing your users'
+  text, and protect it (and the admin token) accordingly.

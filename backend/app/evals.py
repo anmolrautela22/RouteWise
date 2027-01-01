@@ -40,7 +40,8 @@ def score_answer(answer, expected_keywords):
 
 def models_for_tier(db, tier):
     """Models in a tier, cheapest estimated output price first."""
-    rows = db.query(Model).filter(Model.tier == tier).all()
+    rows = (db.query(Model).filter(Model.tier == tier,
+                                   Model.enabled.is_(True)).all())
 
     def sort_key(model):
         pricing = latest_pricing(db, model.id)
@@ -56,7 +57,7 @@ def premium_model(db):
 def _candidates(db, mode, prompt):
     if mode == "premium_only":
         premium = premium_model(db)
-        return ("premium", [premium] if premium else [])
+        return ("premium", [premium] if premium and premium.enabled else [])
     tier, _reason = classify(prompt)
     return tier, models_for_tier(db, tier)
 

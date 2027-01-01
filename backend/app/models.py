@@ -56,6 +56,9 @@ class Model(Base):
     name = Column(String(120), unique=True, nullable=False)
     tier = Column(String(20), nullable=False, index=True)  # cheap | strong
     is_premium_baseline = Column(Boolean, default=False, nullable=False)
+    # Disabled models stay in the catalogue (history and pricing intact)
+    # but routing skips them until they are enabled again.
+    enabled = Column(Boolean, default=True, nullable=False)
     provider = relationship("Provider")
 
 
@@ -87,6 +90,16 @@ class RequestLog(Base):
     model_id = Column(Integer, ForeignKey("models.id"), nullable=True, index=True)
     prompt_hash = Column(String(64), nullable=False, index=True)
     prompt_preview = Column(String(200), nullable=False, default="")
+    # Full prompt and answer, kept so the request detail view can show
+    # exactly what was asked and answered. Older rows may leave these
+    # empty; the preview still covers those.
+    prompt_text = Column(Text, nullable=False, default="")
+    answer_text = Column(Text, nullable=False, default="")
+    # exact | similarity | "" when no cache served the request.
+    cache_type = Column(String(20), nullable=False, default="")
+    similarity = Column(Float, nullable=True)
+    # JSON list of fallback steps, e.g. ["model-a: timeout", "model-b: ok"].
+    fallback_chain = Column(Text, nullable=False, default="")
     routing_reason = Column(Text, nullable=False, default="")
     status = Column(String(20), nullable=False, index=True)  # success | error | cache_hit
     cache_hit = Column(Boolean, default=False, nullable=False)

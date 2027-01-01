@@ -44,6 +44,9 @@ class ChatResponse(BaseModel):
     tier: str
     routing_reason: str
     cache_hit: bool
+    # exact | similarity | None when a provider answered.
+    cache_type: str | None = None
+    similarity: float | None = None
     input_tokens: int
     output_tokens: int
     estimated_cost_usd: float
@@ -80,3 +83,14 @@ class OpenAIChatRequest(BaseModel):
     temperature: float | None = None  # accepted for compatibility, not used
     # stream=true replies with Server-Sent Events in OpenAI chunk shape.
     stream: bool = False
+
+
+class ModelPatch(BaseModel):
+    """Update a catalogue model: estimated prices and/or enabled state.
+
+    Price changes are stored as a new pricing row, so earlier cost
+    estimates keep the prices that were current when they were made.
+    """
+    input_usd_per_1m: float | None = Field(default=None, ge=0, le=100000)
+    output_usd_per_1m: float | None = Field(default=None, ge=0, le=100000)
+    enabled: bool | None = None

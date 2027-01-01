@@ -42,6 +42,8 @@ export interface RequestItem {
   routing_reason: string;
   status: string;
   cache_hit: boolean;
+  cache_type: string | null;
+  similarity: number | null;
   input_tokens: number;
   output_tokens: number;
   estimated_cost_usd: number;
@@ -64,6 +66,8 @@ export interface ChatResponse {
   tier: string;
   routing_reason: string;
   cache_hit: boolean;
+  cache_type: string | null;
+  similarity: number | null;
   input_tokens: number;
   output_tokens: number;
   estimated_cost_usd: number;
@@ -115,6 +119,43 @@ export interface DailyUsage {
   errors: number;
   cheap_requests: number;
   strong_requests: number;
+}
+
+export interface ModelInfo {
+  id: number;
+  name: string;
+  provider: string | null;
+  tier: string;
+  is_premium_baseline: boolean;
+  enabled: boolean;
+  input_usd_per_1m: number | null;
+  output_usd_per_1m: number | null;
+  pricing_updated_at: string | null;
+  prices_are_estimates: boolean;
+}
+
+export interface RequestDetail {
+  id: number;
+  project: string;
+  project_id: number;
+  model: string | null;
+  provider: string | null;
+  tier: string | null;
+  prompt: string;
+  answer: string;
+  routing_reason: string;
+  fallback_chain: string[];
+  status: string;
+  cache_hit: boolean;
+  cache_type: string | null;
+  similarity: number | null;
+  input_tokens: number;
+  output_tokens: number;
+  estimated_cost_usd: number;
+  premium_cost_usd: number;
+  latency_ms: number;
+  error: string | null;
+  created_at: string | null;
 }
 
 export interface EvalList {
@@ -232,6 +273,16 @@ export const api = {
     link.click();
     URL.revokeObjectURL(url);
   },
+  models: () => request<{ models: ModelInfo[] }>("/models"),
+  patchModel: (
+    id: number,
+    patch: { input_usd_per_1m?: number; output_usd_per_1m?: number; enabled?: boolean },
+  ) =>
+    request<ModelInfo>(`/models/${id}`, {
+      method: "PATCH",
+      body: JSON.stringify(patch),
+    }),
+  requestDetail: (id: number) => request<RequestDetail>(`/requests/${id}`),
   evals: () => request<EvalList>("/evals"),
   runEvals: () => request<EvalList>("/evals/run", { method: "POST" }),
 };

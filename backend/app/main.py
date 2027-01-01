@@ -11,7 +11,7 @@ from datetime import datetime, timedelta, timezone
 from fastapi import Depends, FastAPI, Header, HTTPException, Query
 from fastapi.responses import StreamingResponse
 from fastapi.middleware.cors import CORSMiddleware
-from sqlalchemy import case, func
+from sqlalchemy import case, func, text
 from sqlalchemy.orm import Session
 
 from .cache import cache, cache_key
@@ -20,13 +20,16 @@ from .catalog import estimate_cost, latest_pricing, seed_catalog
 from .config import settings
 from .db import Base, SessionLocal, engine, get_db
 from .evals import create_eval_pair, execute_run, run_summary
-from .models import ApiKey, EvalRun, Model, Project, Provider, RequestLog, User
+from .models import (ApiKey, EvalRun, Model, ModelPricing, Project, Provider,
+                     RequestLog, User)
 from .providers import ProviderError, call_model
 from .ratelimit import limiter
 from .webhooks import crossed_thresholds, send_budget_alert
 from .routing import classify, estimate_tokens
 from .schemas import (ApiKeyOut, ApiKeyRotated, ChatRequest, ChatResponse,
-                      OpenAIChatRequest, ProjectCreate, ProjectCreated, ProjectOut)
+                      ModelPatch, OpenAIChatRequest, ProjectCreate,
+                      ProjectCreated, ProjectOut)
+from .similarity import similarity_cache
 from .security import generate_api_key, hash_api_key
 
 from contextlib import asynccontextmanager
@@ -43,7 +46,7 @@ async def lifespan(_app):
     yield
 
 
-app = FastAPI(title="RouteWise", version="0.5.0", lifespan=lifespan)
+app = FastAPI(title="RouteWise", version="0.6.0", lifespan=lifespan)
 app.add_middleware(CORSMiddleware, allow_origins=settings.cors_origins,
                    allow_methods=["*"], allow_headers=["*"])
 
@@ -86,8 +89,45 @@ ADMIN = [Depends(require_admin)]
 
 @app.get("/health")
 def health():
-    return {"status": "ok", "version": "0.5.0", "mock_mode": settings.mock_mode,
+    return {"status": "ok", "version": "0.6.0", "mock_mode": settings.mock_mode,
             "database": "postgresql" if settings.database_url.startswith("postgres") else "sqlite"}
+
+
+@app.get("/health/ready")
+def health_ready(db: Session = Depends(get_db)):
+    """Readiness: database reachable, cache mode, provider circuits.
+
+    Reports state only, never keys or connection strings.
+    """
+    try:
+        db.execute(text("SELECT 1"))
+        database_ok = True
+    except Exception:
+        database_ok = False
+    providers = [row.name for row in db.query(Provider).order_by(Provider.name).all()] \
+        if database_ok else []
+    circuits = breaker.snapshot(settings.circuit_failure_threshold,
+                                settings.circuit_cooldown_seconds)
+    for name in providers:
+        circuits.setdefault(name, {"state": "closed",
+                                   "consecutive_failures": 0,
+                                   "cooldown_remaining_seconds": 0.0})
+    return {
+        "status": "ready" if database_ok else "not_ready",
+        "version": "0.6.0",
+        "mock_mode": settings.mock_mode,
+        "database": {
+            "kind": "postgresql" if settings.database_url.startswith("postgres") else "sqlite",
+            "reachable": database_ok,
+        },
+        "cache": {
+            "mode": getattr(cache, "mode", "memory"),
+            "similarity_enabled": settings.similarity_cache_enabled,
+            "similarity_threshold": settings.similarity_cache_threshold,
+            "similarity_entries": len(similarity_cache),
+        },
+        "provider_circuits": circuits,
+    }
 
 
 @app.post("/projects", response_model=ProjectCreated, status_code=201,
@@ -115,6 +155,68 @@ def create_project(payload: ProjectCreate, db: Session = Depends(get_db)):
 @app.get("/projects", response_model=list[ProjectOut], dependencies=ADMIN)
 def list_projects(db: Session = Depends(get_db)):
     return [project_out(db, p) for p in db.query(Project).order_by(Project.id).all()]
+
+
+def model_out(db, model):
+    provider = db.query(Provider).filter_by(id=model.provider_id).first()
+    pricing = latest_pricing(db, model.id)
+    return {
+        "id": model.id,
+        "name": model.name,
+        "provider": provider.name if provider else None,
+        "tier": model.tier,
+        "is_premium_baseline": model.is_premium_baseline,
+        "enabled": model.enabled,
+        "input_usd_per_1m": pricing.input_usd_per_1m if pricing else None,
+        "output_usd_per_1m": pricing.output_usd_per_1m if pricing else None,
+        "pricing_updated_at": (pricing.effective_at.isoformat()
+                               if pricing and pricing.effective_at else None),
+        "prices_are_estimates": True,
+    }
+
+
+@app.get("/models", dependencies=ADMIN)
+def list_models(db: Session = Depends(get_db)):
+    """The model catalogue: providers, tiers, estimated prices, state."""
+    models = (db.query(Model).join(Provider)
+              .order_by(Model.tier, Provider.name, Model.name).all())
+    return {"models": [model_out(db, model) for model in models]}
+
+
+@app.patch("/models/{model_id}", dependencies=ADMIN)
+def update_model(model_id: int, payload: ModelPatch,
+                 db: Session = Depends(get_db)):
+    """Update estimated pricing and/or enable or disable a model.
+
+    A price change adds a new pricing row instead of rewriting the old
+    one, so past cost estimates keep the prices they were made with.
+    Disabled models are skipped by routing, with the skip logged.
+    """
+    if (payload.input_usd_per_1m is None
+            and payload.output_usd_per_1m is None
+            and payload.enabled is None):
+        raise HTTPException(
+            422, "Nothing to update: send input_usd_per_1m, "
+                 "output_usd_per_1m, and/or enabled.")
+    model = db.query(Model).filter_by(id=model_id).first()
+    if model is None:
+        raise HTTPException(404, f"No model with id {model_id}.")
+    if (payload.input_usd_per_1m is not None
+            or payload.output_usd_per_1m is not None):
+        current = latest_pricing(db, model.id)
+        db.add(ModelPricing(
+            model_id=model.id,
+            input_usd_per_1m=(payload.input_usd_per_1m
+                              if payload.input_usd_per_1m is not None
+                              else (current.input_usd_per_1m if current else 0.0)),
+            output_usd_per_1m=(payload.output_usd_per_1m
+                               if payload.output_usd_per_1m is not None
+                               else (current.output_usd_per_1m if current else 0.0))))
+    if payload.enabled is not None:
+        model.enabled = payload.enabled
+    db.commit()
+    db.refresh(model)
+    return model_out(db, model)
 
 
 def api_key_out(key):
@@ -189,11 +291,19 @@ def authenticate(db, authorization):
 
 def models_for_tier(db, tier):
     # Cheapest estimated output price first within the tier.
-    rows = (db.query(Model).join(Provider).filter(Model.tier == tier).all())
+    # Disabled models are skipped by routing.
+    rows = (db.query(Model).join(Provider)
+            .filter(Model.tier == tier, Model.enabled.is_(True)).all())
     def sort_key(model):
         pricing = latest_pricing(db, model.id)
         return pricing.output_usd_per_1m if pricing else 1e9
     return sorted(rows, key=sort_key)
+
+
+def disabled_models_for_tier(db, tier):
+    return (db.query(Model).filter(Model.tier == tier,
+                                   Model.enabled.is_(False))
+            .order_by(Model.name).all())
 
 
 def premium_model(db):
@@ -255,6 +365,10 @@ def execute_chat(db, project, api_key, prompt, tier_request, max_tokens,
     prompt_hash = hashlib.sha256(prompt.encode()).hexdigest()
     preview = " ".join(prompt.split())[:200]
     if forced_model is not None:
+        if not forced_model.enabled:
+            raise HTTPException(
+                503, f"Model {forced_model.name} is disabled in the "
+                     f"catalogue. Enable it or choose another model.")
         tier = forced_model.tier
         reason = f"{tier} model: {forced_model.name} requested by caller"
     elif tier_request == "auto":
@@ -263,24 +377,59 @@ def execute_chat(db, project, api_key, prompt, tier_request, max_tokens,
         tier = tier_request
         reason = f"{tier} model: tier override requested by caller"
     cache_scope = forced_model.name if forced_model else tier_request
+    # Similarity answers are scoped by resolved tier (or pinned model),
+    # so a cheap-tier answer is never served to a strong-tier request.
+    similarity_scope = f"model:{forced_model.name}" if forced_model else tier
     premium = premium_model(db)
     premium_pricing = latest_pricing(db, premium.id) if premium else None
 
-    cached = cache.get(cache_key(project.id, prompt, cache_scope))
-    if cached:
+    def serve_cached(cached, cache_type, similarity, note):
         latency = (time.perf_counter() - started) * 1000
+        final_reason = reason + note
         log_request(db, project_id=project.id, model_id=cached["model_id"],
                     prompt_hash=prompt_hash, prompt_preview=preview,
-                    routing_reason=reason + "; exact-prompt cache hit",
+                    prompt_text=prompt,
+                    answer_text=cached["response"]["answer"],
+                    cache_type=cache_type, similarity=similarity,
+                    fallback_chain="[]",
+                    routing_reason=final_reason,
                     status="cache_hit", cache_hit=True,
-                    input_tokens=cached["input_tokens"], output_tokens=cached["output_tokens"],
-                    estimated_cost_usd=0.0, premium_cost_usd=0.0, latency_ms=latency)
-        return {**cached["response"], "cache_hit": True, "estimated_cost_usd": 0.0,
+                    input_tokens=cached["input_tokens"],
+                    output_tokens=cached["output_tokens"],
+                    estimated_cost_usd=0.0, premium_cost_usd=0.0,
+                    latency_ms=latency)
+        return {**cached["response"], "cache_hit": True,
+                "cache_type": cache_type, "similarity": similarity,
+                "routing_reason": final_reason,
+                "estimated_cost_usd": 0.0,
                 "latency_ms": round(latency, 2)}
 
+    cached = cache.get(cache_key(project.id, prompt, cache_scope))
+    if cached:
+        return serve_cached(cached, "exact", 1.0, "; exact-prompt cache hit")
+
+    if settings.similarity_cache_enabled:
+        similarity_cache.max_entries = max(
+            1, settings.similarity_cache_max_entries)
+        match = similarity_cache.find(
+            project.id, similarity_scope, prompt,
+            settings.similarity_cache_threshold)
+        if match:
+            payload, score = match
+            return serve_cached(
+                payload, "similarity", round(score, 4),
+                f"; near-duplicate cache hit (similarity {score:.2f})")
+
     candidates = [forced_model] if forced_model else models_for_tier(db, tier)
+    disabled = [] if forced_model else disabled_models_for_tier(db, tier)
+    if disabled:
+        reason += "; skipped disabled model(s): " + ", ".join(
+            model.name for model in disabled)
     if not candidates:
-        raise HTTPException(503, f"No models configured for tier {tier}.")
+        raise HTTPException(
+            503, f"No enabled models available for tier {tier}." +
+            (" Disabled: " + ", ".join(m.name for m in disabled) + "."
+             if disabled else ""))
     input_estimate = estimate_tokens(prompt)
     worst_case = max(estimate_cost(latest_pricing(db, m.id), input_estimate,
                                    max_tokens) for m in candidates)
@@ -316,23 +465,34 @@ def execute_chat(db, project, api_key, prompt, tier_request, max_tokens,
             reason + "; fallback after " + "; ".join(errors))
         response = {"answer": answer, "model": model.name, "provider": provider.name,
                     "tier": tier, "routing_reason": final_reason, "cache_hit": False,
+                    "cache_type": None, "similarity": None,
                     "input_tokens": input_tokens, "output_tokens": output_tokens,
                     "estimated_cost_usd": round(cost, 8), "latency_ms": round(latency, 2),
                     "mock": settings.mock_mode}
         log_request(db, project_id=project.id, model_id=model.id, prompt_hash=prompt_hash,
-                    prompt_preview=preview, routing_reason=final_reason, status="success",
+                    prompt_preview=preview, prompt_text=prompt,
+                    answer_text=answer, cache_type="", similarity=None,
+                    fallback_chain=json.dumps(errors + [f"{model.name}: ok"]),
+                    routing_reason=final_reason, status="success",
                     cache_hit=False, input_tokens=input_tokens, output_tokens=output_tokens,
                     estimated_cost_usd=cost, premium_cost_usd=premium_cost,
                     latency_ms=latency, error="; ".join(errors) or None)
-        cache.set(cache_key(project.id, prompt, cache_scope),
-                  {"model_id": model.id, "input_tokens": input_tokens,
-                   "output_tokens": output_tokens, "response": response})
+        payload = {"model_id": model.id, "input_tokens": input_tokens,
+                   "output_tokens": output_tokens, "response": response}
+        cache.set(cache_key(project.id, prompt, cache_scope), payload)
+        if settings.similarity_cache_enabled:
+            similarity_cache.max_entries = max(
+                1, settings.similarity_cache_max_entries)
+            similarity_cache.store(project.id, similarity_scope, prompt, payload)
         maybe_send_budget_alerts(db, project, spent, spent + cost)
         return response
 
     latency = (time.perf_counter() - started) * 1000
     log_request(db, project_id=project.id, model_id=None, prompt_hash=prompt_hash,
-                prompt_preview=preview, routing_reason=reason, status="error",
+                prompt_preview=preview, prompt_text=prompt, answer_text="",
+                cache_type="", similarity=None,
+                fallback_chain=json.dumps(errors),
+                routing_reason=reason, status="error",
                 cache_hit=False, input_tokens=input_estimate, output_tokens=0,
                 estimated_cost_usd=0.0, premium_cost_usd=0.0, latency_ms=latency,
                 error="; ".join(errors))
@@ -633,6 +793,7 @@ def list_requests(q: str = "", status: str = "", model: str = "",
         "id": r.id, "project": project_name, "model": model_name,
         "prompt_preview": r.prompt_preview, "routing_reason": r.routing_reason,
         "status": r.status, "cache_hit": r.cache_hit,
+        "cache_type": r.cache_type or None, "similarity": r.similarity,
         "input_tokens": r.input_tokens, "output_tokens": r.output_tokens,
         "estimated_cost_usd": round(r.estimated_cost_usd, 8),
         "latency_ms": round(r.latency_ms, 2),
@@ -682,6 +843,53 @@ def export_requests_csv(q: str = "", status: str = "", model: str = "",
         iter([buffer.getvalue()]), media_type="text/csv",
         headers={"Content-Disposition":
                  'attachment; filename="routewise-requests.csv"'})
+
+@app.get("/requests/{request_id}", dependencies=ADMIN)
+def request_detail(request_id: int, db: Session = Depends(get_db)):
+    """One request in full: prompt, answer, routing, fallback, cost."""
+    row = (db.query(RequestLog, Model, Project)
+           .outerjoin(Model, RequestLog.model_id == Model.id)
+           .join(Project, RequestLog.project_id == Project.id)
+           .filter(RequestLog.id == request_id).first())
+    if row is None:
+        raise HTTPException(404, f"No request with id {request_id}.")
+    r, model, project = row
+    provider = (db.query(Provider).filter_by(id=model.provider_id).first()
+                if model else None)
+    try:
+        fallback_chain = json.loads(r.fallback_chain or "[]")
+        if not isinstance(fallback_chain, list):
+            fallback_chain = []
+    except (ValueError, TypeError):
+        fallback_chain = []
+    if not fallback_chain and r.error:
+        fallback_chain = [part.strip() for part in r.error.split(";")
+                          if part.strip()]
+    return {
+        "id": r.id,
+        "project": project.name,
+        "project_id": project.id,
+        "model": model.name if model else None,
+        "provider": provider.name if provider else None,
+        "tier": model.tier if model else None,
+        "prompt": r.prompt_text or r.prompt_preview,
+        "answer": r.answer_text or "",
+        "prompt_preview": r.prompt_preview,
+        "routing_reason": r.routing_reason,
+        "fallback_chain": fallback_chain,
+        "status": r.status,
+        "cache_hit": r.cache_hit,
+        "cache_type": r.cache_type or None,
+        "similarity": r.similarity,
+        "input_tokens": r.input_tokens,
+        "output_tokens": r.output_tokens,
+        "estimated_cost_usd": round(r.estimated_cost_usd, 8),
+        "premium_cost_usd": round(r.premium_cost_usd, 8),
+        "latency_ms": round(r.latency_ms, 2),
+        "error": r.error,
+        "created_at": r.created_at.isoformat() if r.created_at else None,
+    }
+
 
 @app.post("/evals/run", status_code=202, dependencies=ADMIN)
 def start_eval(db: Session = Depends(get_db)):

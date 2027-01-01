@@ -8,6 +8,8 @@ import {
   type DailyUsage,
   type DashboardSummary,
   type EvalRun,
+  type ModelInfo,
+  type RequestDetail,
   type RequestPage,
 } from "./api";
 
@@ -33,6 +35,9 @@ export default function App() {
   const [busy, setBusy] = useState(false);
   const [daily, setDaily] = useState<DailyUsage[]>([]);
   const [hasAdminToken, setHasAdminToken] = useState(() => Boolean(storedAdminToken()));
+  const [models, setModels] = useState<ModelInfo[]>([]);
+  const [priceDrafts, setPriceDrafts] = useState<Record<number, { input: string; output: string }>>({});
+  const [detail, setDetail] = useState<RequestDetail | null>(null);
 
   useEffect(() => {
     const sync = () => setHasAdminToken(Boolean(storedAdminToken()));
@@ -42,16 +47,18 @@ export default function App() {
 
   const refresh = useCallback(async () => {
     try {
-      const [summaryData, requestData, evalData, dailyData] = await Promise.all([
+      const [summaryData, requestData, evalData, dailyData, modelData] = await Promise.all([
         api.summary(),
         api.requests({ q: search, status, page, pageSize: 10 }),
         api.evals(),
         api.daily(14),
+        api.models(),
       ]);
       setSummary(summaryData);
       setRequests(requestData);
       setEvalRuns(evalData.runs);
       setDaily(dailyData.days);
+      setModels(modelData.models);
       setError("");
     } catch (err) {
       setError(err instanceof Error ? err.message : "Could not reach the RouteWise API.");
@@ -148,6 +155,51 @@ export default function App() {
       setError(err instanceof Error ? err.message : "Evaluation failed to start.");
     } finally {
       setBusy(false);
+    }
+  }
+
+  async function savePrices(model: ModelInfo) {
+    const draft = priceDrafts[model.id];
+    if (!draft) return;
+    const input = Number(draft.input);
+    const output = Number(draft.output);
+    if (!Number.isFinite(input) || !Number.isFinite(output) || input < 0 || output < 0) {
+      setError("Prices must be numbers of zero or more, in dollars per 1M tokens.");
+      return;
+    }
+    setBusy(true);
+    try {
+      const updated = await api.patchModel(model.id, {
+        input_usd_per_1m: input,
+        output_usd_per_1m: output,
+      });
+      setModels((previous) => previous.map((m) => (m.id === updated.id ? updated : m)));
+      setError("");
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Could not save those prices.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function toggleModel(model: ModelInfo) {
+    setBusy(true);
+    try {
+      const updated = await api.patchModel(model.id, { enabled: !model.enabled });
+      setModels((previous) => previous.map((m) => (m.id === updated.id ? updated : m)));
+      setError("");
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Could not update that model.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function openDetail(id: number) {
+    try {
+      setDetail(await api.requestDetail(id));
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Could not load that request.");
     }
   }
 
@@ -338,6 +390,65 @@ export default function App() {
       </section>
 
       <section className="panel" style={{ marginBottom: 14 }}>
+        <h2>Models</h2>
+        <p className="muted">
+          The catalogue routing chooses from. Prices are estimates in dollars
+          per 1M tokens; saving new prices keeps the old ones for past cost
+          estimates. Disabled models are skipped, and the skip is logged.
+        </p>
+        <table>
+          <thead>
+            <tr><th>Model</th><th>Tier</th><th>Input $/1M</th><th>Output $/1M</th><th></th><th></th></tr>
+          </thead>
+          <tbody>
+            {models.map((model) => {
+              const draft = priceDrafts[model.id] ?? {
+                input: String(model.input_usd_per_1m ?? ""),
+                output: String(model.output_usd_per_1m ?? ""),
+              };
+              return (
+                <tr key={model.id} className={model.enabled ? "" : "row-disabled"}>
+                  <td>
+                    {model.name}
+                    <div className="muted">
+                      {model.provider}{model.is_premium_baseline ? " · premium baseline" : ""}
+                      {model.enabled ? "" : " · disabled"}
+                    </div>
+                  </td>
+                  <td>{model.tier}</td>
+                  <td>
+                    <input className="price-input" type="number" min="0" step="0.001"
+                           aria-label={`Input price for ${model.name}`}
+                           value={draft.input}
+                           onChange={(e) => setPriceDrafts((previous) => ({
+                             ...previous,
+                             [model.id]: { ...draft, input: e.target.value },
+                           }))} />
+                  </td>
+                  <td>
+                    <input className="price-input" type="number" min="0" step="0.001"
+                           aria-label={`Output price for ${model.name}`}
+                           value={draft.output}
+                           onChange={(e) => setPriceDrafts((previous) => ({
+                             ...previous,
+                             [model.id]: { ...draft, output: e.target.value },
+                           }))} />
+                  </td>
+                  <td><button disabled={busy} onClick={() => savePrices(model)}>Save prices</button></td>
+                  <td>
+                    <button disabled={busy} onClick={() => toggleModel(model)}>
+                      {model.enabled ? "Disable" : "Enable"}
+                    </button>
+                  </td>
+                </tr>
+              );
+            })}
+          </tbody>
+        </table>
+        {models.length === 0 && <p className="muted">No models in the catalogue yet.</p>}
+      </section>
+
+      <section className="panel" style={{ marginBottom: 14 }}>
         <h2>API keys</h2>
         <p className="muted">
           Keys are shown masked. Rotating issues a replacement and stops the
@@ -420,10 +531,16 @@ export default function App() {
           </thead>
           <tbody>
             {(requests?.items ?? []).map((item) => (
-              <tr key={item.id}>
+              <tr key={item.id} className="row-clickable" title="Open request detail"
+                  onClick={() => openDetail(item.id)}>
                 <td>{item.prompt_preview}</td>
                 <td>{item.model ?? "—"}</td>
-                <td>{item.status}</td>
+                <td>
+                  {item.status}
+                  {item.cache_type === "similarity" && item.similarity !== null &&
+                    <div className="muted">near-duplicate · {item.similarity.toFixed(2)}</div>}
+                  {item.cache_type === "exact" && <div className="muted">exact match</div>}
+                </td>
                 <td>{item.input_tokens} → {item.output_tokens}</td>
                 <td>{money(item.estimated_cost_usd)}</td>
                 <td>{item.latency_ms} ms</td>
@@ -438,6 +555,61 @@ export default function App() {
           <button disabled={!requests || page >= requests.pages} onClick={() => setPage(page + 1)}>Next</button>
         </div>
       </section>
+
+      {detail && (
+        <div className="drawer-backdrop" onClick={() => setDetail(null)}>
+          <aside className="drawer" onClick={(e) => e.stopPropagation()}
+                 aria-label="Request detail">
+            <div className="drawer-head">
+              <h2>Request #{detail.id}</h2>
+              <button onClick={() => setDetail(null)}>Close</button>
+            </div>
+            <p className="muted">
+              {detail.project} · {detail.provider ?? "no provider"} ·{" "}
+              {detail.model ?? "no model"}{detail.tier ? ` · ${detail.tier} tier` : ""} ·{" "}
+              {detail.status}
+              {detail.created_at && ` · ${new Date(detail.created_at).toLocaleString()}`}
+            </p>
+            <h3>Prompt</h3>
+            <p className="drawer-text">{detail.prompt}</p>
+            <h3>Answer</h3>
+            <p className="drawer-text">{detail.answer || "No answer was returned."}</p>
+            <h3>Why this model</h3>
+            <p className="drawer-text">{detail.routing_reason}</p>
+            {detail.fallback_chain.length > 0 && (
+              <>
+                <h3>Fallback chain</h3>
+                <ol className="drawer-chain">
+                  {detail.fallback_chain.map((step, index) => (
+                    <li key={index}>{step}</li>
+                  ))}
+                </ol>
+              </>
+            )}
+            <h3>Cache</h3>
+            <p className="drawer-text">
+              {detail.cache_hit
+                ? detail.cache_type === "similarity"
+                  ? `Near-duplicate hit, similarity ${detail.similarity?.toFixed(2) ?? "—"}. Served free.`
+                  : "Exact-prompt hit. Served free."
+                : "No cache hit; a provider answered."}
+            </p>
+            <h3>Tokens and cost</h3>
+            <p className="drawer-text">
+              {detail.input_tokens} in → {detail.output_tokens} out ·{" "}
+              {money(detail.estimated_cost_usd)} estimated ·{" "}
+              premium-only would be {money(detail.premium_cost_usd)} ·{" "}
+              {detail.latency_ms} ms
+            </p>
+            {detail.error && (
+              <>
+                <h3>Error</h3>
+                <p className="drawer-text">{detail.error}</p>
+              </>
+            )}
+          </aside>
+        </div>
+      )}
 
       <footer>Costs are estimates from stored list prices, not billing data.</footer>
     </main>

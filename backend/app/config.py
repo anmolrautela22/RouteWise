@@ -45,6 +45,16 @@ class Settings:
     # Set CIRCUIT_FAILURE_THRESHOLD=0 to disable.
     circuit_failure_threshold = int(os.getenv("CIRCUIT_FAILURE_THRESHOLD", "3"))
     circuit_cooldown_seconds = float(os.getenv("CIRCUIT_COOLDOWN_SECONDS", "60"))
+    # Near-duplicate cache: serve a stored answer when a new prompt is
+    # similar enough to a recent one from the same project and tier.
+    # The default threshold is deliberately conservative; lower it only
+    # if near-duplicate answers are acceptable for your traffic.
+    # Set SIMILARITY_CACHE_ENABLED=0 to turn it off entirely.
+    similarity_cache_enabled = os.getenv("SIMILARITY_CACHE_ENABLED", "1") != "0"
+    similarity_cache_threshold = float(
+        os.getenv("SIMILARITY_CACHE_THRESHOLD", "0.92"))
+    similarity_cache_max_entries = int(
+        os.getenv("SIMILARITY_CACHE_MAX_ENTRIES", "500"))
     cors_origins = [origin.strip() for origin in
                     os.getenv("CORS_ORIGINS", "http://localhost:5173").split(",")
                     if origin.strip()]

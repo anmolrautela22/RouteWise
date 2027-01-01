@@ -64,6 +64,26 @@ class ProviderCircuitBreaker:
             if threshold > 0 and entry["failures"] >= threshold:
                 entry["open_until"] = now + cooldown_seconds
 
+    def snapshot(self, threshold, cooldown_seconds, now=None):
+        """Provider circuit states for the readiness check. No secrets."""
+        now = self._clock() if now is None else now
+        states = {}
+        with self._lock:
+            for provider, entry in self._state.items():
+                if threshold <= 0 or entry["failures"] < threshold:
+                    state = "closed"
+                elif now < entry["open_until"]:
+                    state = "open"
+                else:
+                    state = "half_open"
+                states[provider] = {
+                    "state": state,
+                    "consecutive_failures": entry["failures"],
+                    "cooldown_remaining_seconds": round(
+                        max(0.0, entry["open_until"] - now), 1),
+                }
+        return states
+
     def clear(self):
         with self._lock:
             self._state.clear()
