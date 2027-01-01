@@ -21,6 +21,11 @@ class ProjectCreate(BaseModel):
         default="none", examples=["monthly"])
     owner_email: str | None = Field(default=None, max_length=255)
     webhook_url: str | None = Field(default=None, max_length=500)
+    # Requests per minute allowed per API key on this project.
+    # Omitted/null uses the global RATE_LIMIT_PER_MINUTE default;
+    # 0 means this project's keys are unlimited.
+    rate_limit_per_minute: int | None = Field(
+        default=None, ge=0, le=100000, examples=[120])
 
     @field_validator("webhook_url")
     @classmethod
@@ -44,6 +49,8 @@ class ProjectOut(BaseModel):
     budget_period_start: str | None = None
     budget_used_pct: float
     webhook_url: str | None = None
+    # null = global default applies; 0 = unlimited for this project.
+    rate_limit_per_minute: int | None = None
 
 
 class ProjectCreated(ProjectOut):
@@ -169,3 +176,31 @@ class RoutingSettingsPatch(BaseModel):
     @classmethod
     def _keywords_are_clean(cls, value):
         return _clean_keywords(value)
+
+
+class ConfigModelImport(BaseModel):
+    """One catalogue model in a config import, matched by name.
+
+    Only estimated pricing and the enabled flag can change. Provider,
+    tier, and premium-baseline state are part of the catalogue itself
+    and are never imported.
+    """
+    name: str = Field(min_length=1, max_length=120)
+    input_usd_per_1m: float | None = Field(default=None, ge=0, le=100000)
+    output_usd_per_1m: float | None = Field(default=None, ge=0, le=100000)
+    enabled: bool | None = None
+
+
+class ConfigImport(BaseModel):
+    """Apply an exported configuration.
+
+    Routing settings and model pricing/enabled state are applied.
+    Anything else in the file, including the exported project list and
+    any key-shaped fields someone added by hand, is accepted and
+    ignored: projects and API keys are never imported.
+    """
+    routing: RoutingSettingsPatch | None = None
+    models: list[ConfigModelImport] | None = Field(
+        default=None, max_length=200)
+    # Carried in exports for reference; deliberately not applied.
+    projects: list[Any] | None = None

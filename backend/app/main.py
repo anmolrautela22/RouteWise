@@ -22,13 +22,14 @@ from .config import settings
 from .db import Base, SessionLocal, engine, get_db
 from .evals import create_eval_pair, execute_run, run_summary
 from .models import (ApiKey, EvalRun, Model, ModelPricing, Project, Provider,
-                     RequestLog, User)
+                     RequestLog, User, WebhookDelivery)
 from .providers import ProviderError, call_model
 from .ratelimit import limiter
 from .webhooks import crossed_thresholds, send_budget_alert
 from .routing import (classify, estimate_tokens, get_routing_config,
                       save_routing_config)
 from .schemas import (ApiKeyOut, ApiKeyRotated, ChatRequest, ChatResponse,
+                      ConfigImport,
                       ModelPatch, OpenAIChatRequest, ProjectCreate,
                       ProjectCreated, ProjectOut, PurgeRequests,
                       RoutingSettingsPatch)
@@ -66,6 +67,9 @@ OPENAPI_TAGS = [
      "description": "The request log: search, detail, CSV export."},
     {"name": "Evaluations",
      "description": "Routed versus premium-only quality checks."},
+    {"name": "Webhooks",
+     "description": "Budget-alert delivery log: every attempt, "
+                    "delivered or not."},
     {"name": "Settings",
      "description": "Editable routing rules."},
     {"name": "Admin",
@@ -76,7 +80,7 @@ OPENAPI_TAGS = [
 
 app = FastAPI(
     title="RouteWise",
-    version="0.8.0",
+    version="0.9.0",
     lifespan=lifespan,
     description=(
         "A cost-aware model router. Simple requests go to cheap models, "
@@ -120,7 +124,8 @@ def project_out(db, project):
             "budget_period_start": (period_start().date().isoformat()
                                     if monthly else None),
             "budget_used_pct": round(100 * spent / project.budget_usd, 2) if project.budget_usd else 0.0,
-            "webhook_url": project.webhook_url}
+            "webhook_url": project.webhook_url,
+            "rate_limit_per_minute": project.rate_limit_per_minute}
 
 
 def require_admin(x_admin_token: str | None = Header(default=None,
@@ -148,7 +153,7 @@ ADMIN = [Depends(require_admin)]
 @app.get("/health", tags=["Health"], summary="Liveness check")
 def health():
     """Lightweight liveness probe for uptime checks."""
-    return {"status": "ok", "version": "0.8.0", "mock_mode": settings.mock_mode,
+    return {"status": "ok", "version": "0.9.0", "mock_mode": settings.mock_mode,
             "log_prompts": settings.log_prompts,
             "database": "postgresql" if settings.database_url.startswith("postgres") else "sqlite"}
 
@@ -175,7 +180,7 @@ def health_ready(db: Session = Depends(get_db)):
                                    "cooldown_remaining_seconds": 0.0})
     return {
         "status": "ready" if database_ok else "not_ready",
-        "version": "0.8.0",
+        "version": "0.9.0",
         "mock_mode": settings.mock_mode,
         "database": {
             "kind": "postgresql" if settings.database_url.startswith("postgres") else "sqlite",
@@ -213,7 +218,8 @@ def create_project(payload: ProjectCreate, db: Session = Depends(get_db)):
         budget_period=payload.budget_period,
         budget_alert_period=(period_key()
                              if payload.budget_period == "monthly" else None),
-        webhook_url=payload.webhook_url)
+        webhook_url=payload.webhook_url,
+        rate_limit_per_minute=payload.rate_limit_per_minute)
     db.add(project)
     db.flush()
     raw_key = generate_api_key()
@@ -433,23 +439,48 @@ def maybe_send_budget_alerts(db, project, spent_before, spent_after):
             "estimated": True,
         }
         try:
-            delivered = send_budget_alert(project.webhook_url, payload)
-        except Exception:
-            delivered = False
-        if delivered:
-            setattr(project, flag, True)
+            result = send_budget_alert(project.webhook_url, payload)
+        except Exception as exc:
+            result = (False, None, f"{type(exc).__name__}: {exc}")
+        if isinstance(result, tuple):
+            delivered, status_code, error = result
+        else:
+            # Plain True/False senders (tests, simple stubs) still work.
+            delivered = bool(result)
+            status_code = None
+            error = None if delivered else "delivery failed"
+        # Every attempt lands in the delivery log, success or failure,
+        # so a silent webhook is visible instead of a mystery. The log
+        # write itself is best-effort too: it must never break chat.
+        try:
+            db.add(WebhookDelivery(
+                project_id=project.id, threshold_pct=threshold,
+                budget_period=project.budget_period or "none",
+                period=(period_key() if is_monthly(project) else None),
+                success=bool(delivered), status_code=status_code,
+                error=error))
+            if delivered:
+                setattr(project, flag, True)
             db.commit()
+        except Exception:
+            db.rollback()
 
 
 def execute_chat(db, project, api_key, prompt, tier_request, max_tokens,
                  forced_model=None):
     """Shared routing core for /v1/chat and /v1/chat/completions."""
     started = time.perf_counter()
-    allowed, retry_after = limiter.check(api_key.id, settings.rate_limit_per_minute)
+    # A project's own limit wins over the global default; 0 on the
+    # project means unlimited even when a global limit is set. The
+    # window is still counted per API key.
+    rate_limit = (project.rate_limit_per_minute
+                  if project.rate_limit_per_minute is not None
+                  else settings.rate_limit_per_minute)
+    allowed, retry_after = limiter.check(api_key.id, rate_limit)
     if not allowed:
         raise HTTPException(
             429,
-            f"Rate limit exceeded: {settings.rate_limit_per_minute} requests "
+            f"Rate limit exceeded: {rate_limit} requests "
             f"per minute for this API key. Retry in {retry_after:.0f}s.",
             headers={"Retry-After": str(max(1, round(retry_after)))})
     prompt = prompt.strip()
@@ -801,6 +832,26 @@ def dashboard_summary(db: Session = Depends(get_db)):
         model_mix.append({"model": name, "tier": tier, "requests": count,
                           "estimated_cost_usd": round(float(cost), 8)})
 
+    # Token usage by model, aggregated in SQL. Only provider-answered
+    # requests count: cache hits reuse an earlier answer and consume
+    # no new tokens, so including them would double-count.
+    tokens_by_model = []
+    token_rows = (db.query(
+                      Model.name, Model.tier,
+                      func.coalesce(func.sum(RequestLog.input_tokens), 0),
+                      func.coalesce(func.sum(RequestLog.output_tokens), 0),
+                      func.count(RequestLog.id))
+                  .join(RequestLog, RequestLog.model_id == Model.id)
+                  .filter(RequestLog.status == "success")
+                  .group_by(Model.name, Model.tier)
+                  .order_by(Model.tier, Model.name).all())
+    for name, tier, input_tokens, output_tokens, count in token_rows:
+        tokens_by_model.append({
+            "model": name, "tier": tier, "requests": int(count),
+            "input_tokens": int(input_tokens),
+            "output_tokens": int(output_tokens),
+            "total_tokens": int(input_tokens) + int(output_tokens)})
+
     # Period spend in one aggregate: monthly projects count only rows
     # from the first of this UTC month, lifetime projects count all.
     period_spend = func.coalesce(func.sum(case(
@@ -810,20 +861,25 @@ def dashboard_summary(db: Session = Depends(get_db)):
     lifetime_spend = func.coalesce(
         func.sum(RequestLog.estimated_cost_usd), 0.0)
     spend_rows = (db.query(Project.id, Project.name, Project.budget_usd,
-                           Project.budget_period, period_spend, lifetime_spend)
+                           Project.budget_period,
+                           Project.rate_limit_per_minute,
+                           period_spend, lifetime_spend)
                   .outerjoin(RequestLog, RequestLog.project_id == Project.id)
                   .group_by(Project.id, Project.name, Project.budget_usd,
-                            Project.budget_period)
+                            Project.budget_period,
+                            Project.rate_limit_per_minute)
                   .order_by(Project.id).all())
     spend_by_project = [{
         "id": project_id, "name": name, "budget_usd": budget,
         "budget_period": period or "none",
+        "rate_limit_per_minute": rate_limit,
         "spent_usd": round(float(spent), 8),
         "lifetime_spent_usd": round(float(lifetime), 8),
         "budget_period_start": (period_start().date().isoformat()
                                 if period == "monthly" else None),
         "budget_used_pct": round(100 * float(spent) / budget, 2) if budget else 0.0,
-    } for project_id, name, budget, period, spent, lifetime in spend_rows]
+    } for project_id, name, budget, period, rate_limit, spent, lifetime
+       in spend_rows]
 
     return {
         "total_requests": int(total),
@@ -837,6 +893,7 @@ def dashboard_summary(db: Session = Depends(get_db)):
         "latency_p95_ms": latency_percentile(db, 95),
         "mock_mode": settings.mock_mode,
         "model_mix": model_mix,
+        "tokens_by_model": tokens_by_model,
         "spend_by_project": spend_by_project,
     }
 
@@ -1056,6 +1113,45 @@ def list_evals(limit: int = Query(10, ge=1, le=50),
             "mock_mode": settings.mock_mode}
 
 
+@app.get("/webhooks/deliveries", dependencies=ADMIN, tags=["Webhooks"],
+         summary="Budget-alert webhook delivery log, newest first")
+def list_webhook_deliveries(project_id: int | None = None,
+                            page: int = Query(1, ge=1),
+                            page_size: int = Query(20, ge=1, le=100),
+                            db: Session = Depends(get_db)):
+    """Every budget-alert attempt, delivered or not.
+
+    Newest first, optionally filtered to one project. Each row says
+    which threshold fired, which budget period it belonged to, and
+    either the receiver's HTTP status code or the error that stopped
+    delivery. Webhook URLs are not included; they can carry secrets.
+    """
+    query = (db.query(WebhookDelivery, Project.name)
+             .join(Project, WebhookDelivery.project_id == Project.id))
+    if project_id is not None:
+        query = query.filter(WebhookDelivery.project_id == project_id)
+    total = query.count()
+    rows = (query.order_by(WebhookDelivery.attempted_at.desc(),
+                           WebhookDelivery.id.desc())
+            .offset((page - 1) * page_size).limit(page_size).all())
+    items = [{
+        "id": delivery.id,
+        "project_id": delivery.project_id,
+        "project": project_name,
+        "threshold_pct": delivery.threshold_pct,
+        "budget_period": delivery.budget_period,
+        "period": delivery.period,
+        "success": delivery.success,
+        "status_code": delivery.status_code,
+        "error": delivery.error,
+        "attempted_at": (delivery.attempted_at.isoformat()
+                         if delivery.attempted_at else None),
+    } for delivery, project_name in rows]
+    return {"items": items, "total": total, "page": page,
+            "page_size": page_size,
+            "pages": math.ceil(total / page_size) if total else 0}
+
+
 @app.post("/admin/purge-requests", dependencies=ADMIN, tags=["Admin"],
           summary="Delete request-log rows older than N days")
 def purge_requests(payload: PurgeRequests, db: Session = Depends(get_db)):
@@ -1074,6 +1170,18 @@ def purge_requests(payload: PurgeRequests, db: Session = Depends(get_db)):
     return {"deleted": int(deleted),
             "older_than_days": payload.older_than_days,
             "cutoff": cutoff.isoformat()}
+
+
+def validate_routing_config(config):
+    """Whole-config routing checks shared by PATCH and config import."""
+    if config["medium_prompt_chars"] >= config["long_prompt_chars"]:
+        raise HTTPException(
+            422, "medium_prompt_chars must be below long_prompt_chars.")
+    overlap = sorted(set(config["strong_keywords"])
+                     & set(config["cheap_keywords"]))
+    if overlap:
+        raise HTTPException(
+            422, "Keywords cannot be on both lists: " + ", ".join(overlap))
 
 
 @app.get("/settings/routing", dependencies=ADMIN, tags=["Settings"],
@@ -1098,14 +1206,7 @@ def update_routing_settings(payload: RoutingSettingsPatch,
         raise HTTPException(
             422, "Nothing to update: send at least one routing setting.")
     config = {**get_routing_config(db), **updates}
-    if config["medium_prompt_chars"] >= config["long_prompt_chars"]:
-        raise HTTPException(
-            422, "medium_prompt_chars must be below long_prompt_chars.")
-    overlap = sorted(set(config["strong_keywords"])
-                     & set(config["cheap_keywords"]))
-    if overlap:
-        raise HTTPException(
-            422, "Keywords cannot be on both lists: " + ", ".join(overlap))
+    validate_routing_config(config)
     return save_routing_config(db, config)
 
 
@@ -1136,3 +1237,126 @@ def eval_history(limit: int = Query(20, ge=2, le=100),
         "completed_at": (run.completed_at.isoformat()
                          if run.completed_at else None),
     } for run in runs], "mock_mode": settings.mock_mode}
+
+
+
+@app.get("/admin/config/export", dependencies=ADMIN, tags=["Admin"],
+         summary="Export routing, catalogue, and project definitions")
+def export_config(db: Session = Depends(get_db)):
+    """Export the gateway configuration as JSON.
+
+    Routing settings, the model catalogue with estimated pricing and
+    enabled state, and project definitions (name, budget, period,
+    rate limit). No API keys, no provider keys, no admin token, and
+    no webhook URLs: those can carry secret tokens, so they stay out
+    of a file meant to be copied between machines.
+    """
+    models = (db.query(Model).join(Provider)
+              .order_by(Model.tier, Provider.name, Model.name).all())
+    projects = db.query(Project).order_by(Project.id).all()
+    return {
+        "format": "routewise-config",
+        "version": 1,
+        "exported_at": datetime.now(timezone.utc).isoformat(),
+        "routing": get_routing_config(db),
+        "models": [{
+            "name": info["name"],
+            "provider": info["provider"],
+            "tier": info["tier"],
+            "is_premium_baseline": info["is_premium_baseline"],
+            "enabled": info["enabled"],
+            "input_usd_per_1m": info["input_usd_per_1m"],
+            "output_usd_per_1m": info["output_usd_per_1m"],
+            "prices_are_estimates": True,
+        } for info in (model_out(db, model) for model in models)],
+        "projects": [{
+            "name": project.name,
+            "budget_usd": project.budget_usd,
+            "budget_period": project.budget_period or "none",
+            "rate_limit_per_minute": project.rate_limit_per_minute,
+            "has_webhook": bool(project.webhook_url),
+        } for project in projects],
+    }
+
+
+@app.post("/admin/config/import", dependencies=ADMIN, tags=["Admin"],
+          summary="Apply an exported configuration")
+def import_config(payload: ConfigImport, db: Session = Depends(get_db)):
+    """Apply routing settings and model pricing/enabled state.
+
+    Models are matched by name; an unknown or repeated name rejects
+    the whole import before anything changes. Price changes add a
+    new pricing row, like PATCH /models/{id}, so past estimates keep
+    their prices. The exported project list is reference only:
+    projects and API keys are never imported, and any key-shaped
+    fields in the file are ignored. The reply summarises exactly
+    what changed, so importing the same file twice changes nothing
+    the second time.
+    """
+    if payload.routing is None and not payload.models:
+        raise HTTPException(
+            422, "Nothing to import: send routing and/or models.")
+
+    # Validate everything before applying anything.
+    routing_updates = (payload.routing.model_dump(exclude_unset=True)
+                       if payload.routing is not None else {})
+    new_routing = None
+    if routing_updates:
+        new_routing = {**get_routing_config(db), **routing_updates}
+        validate_routing_config(new_routing)
+
+    catalogue = {model.name: model for model in db.query(Model).all()}
+    model_updates = []
+    if payload.models:
+        names = [item.name for item in payload.models]
+        repeated = sorted({name for name in names if names.count(name) > 1})
+        if repeated:
+            raise HTTPException(
+                422, "Each model may appear once in an import. "
+                     "Repeated: " + ", ".join(repeated))
+        unknown = sorted(set(names) - set(catalogue))
+        if unknown:
+            raise HTTPException(
+                422, "Unknown model(s) in import: " + ", ".join(unknown) +
+                     ". Known models: " + ", ".join(sorted(catalogue)))
+        model_updates = payload.models
+
+    summary = {"routing_updated": False, "routing_changes": [],
+               "models_updated": [], "models_unchanged": 0,
+               "projects_ignored": len(payload.projects or [])}
+
+    if new_routing is not None:
+        current = get_routing_config(db)
+        changes = sorted(field for field in routing_updates
+                         if current[field] != new_routing[field])
+        if changes:
+            save_routing_config(db, new_routing)
+            summary["routing_updated"] = True
+            summary["routing_changes"] = changes
+
+    for item in model_updates:
+        model = catalogue[item.name]
+        changes = []
+        pricing = latest_pricing(db, model.id)
+        current_input = pricing.input_usd_per_1m if pricing else None
+        current_output = pricing.output_usd_per_1m if pricing else None
+        new_input = (item.input_usd_per_1m
+                     if item.input_usd_per_1m is not None else current_input)
+        new_output = (item.output_usd_per_1m
+                      if item.output_usd_per_1m is not None
+                      else current_output)
+        if (new_input, new_output) != (current_input, current_output):
+            db.add(ModelPricing(model_id=model.id,
+                                input_usd_per_1m=new_input or 0.0,
+                                output_usd_per_1m=new_output or 0.0))
+            changes.append("pricing")
+        if item.enabled is not None and item.enabled != model.enabled:
+            model.enabled = item.enabled
+            changes.append("enabled")
+        if changes:
+            summary["models_updated"].append(
+                {"name": model.name, "changes": changes})
+        else:
+            summary["models_unchanged"] += 1
+    db.commit()
+    return summary

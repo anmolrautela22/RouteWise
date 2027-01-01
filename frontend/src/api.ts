@@ -9,6 +9,8 @@ export interface Project {
   lifetime_spent_usd: number;
   budget_period_start: string | null;
   budget_used_pct: number;
+  // null = global default applies; 0 = unlimited for this project.
+  rate_limit_per_minute: number | null;
 }
 
 export interface ProjectCreated extends Project {
@@ -20,6 +22,15 @@ export interface ModelMix {
   tier: string;
   requests: number;
   estimated_cost_usd: number;
+}
+
+export interface TokensByModel {
+  model: string;
+  tier: string;
+  requests: number;
+  input_tokens: number;
+  output_tokens: number;
+  total_tokens: number;
 }
 
 export interface DashboardSummary {
@@ -34,6 +45,7 @@ export interface DashboardSummary {
   latency_p95_ms: number;
   mock_mode: boolean;
   model_mix: ModelMix[];
+  tokens_by_model: TokensByModel[];
   spend_by_project: Project[];
 }
 
@@ -183,6 +195,35 @@ export interface RequestDetail {
   created_at: string | null;
 }
 
+export interface WebhookDelivery {
+  id: number;
+  project_id: number;
+  project: string;
+  threshold_pct: number;
+  budget_period: string;
+  period: string | null;
+  success: boolean;
+  status_code: number | null;
+  error: string | null;
+  attempted_at: string | null;
+}
+
+export interface WebhookDeliveryPage {
+  items: WebhookDelivery[];
+  total: number;
+  page: number;
+  page_size: number;
+  pages: number;
+}
+
+export interface ConfigImportSummary {
+  routing_updated: boolean;
+  routing_changes: string[];
+  models_updated: { name: string; changes: string[] }[];
+  models_unchanged: number;
+  projects_ignored: number;
+}
+
 export interface EvalList {
   runs: EvalRun[];
   mock_mode: boolean;
@@ -255,10 +296,16 @@ export const api = {
   daily: (days = 14) =>
     request<{ days: DailyUsage[] }>(`/dashboard/daily?days=${days}`),
   projects: () => request<Project[]>("/projects"),
-  createProject: (name: string, budgetUsd: number) =>
+  createProject: (name: string, budgetUsd: number, rateLimitPerMinute?: number | null) =>
     request<ProjectCreated>("/projects", {
       method: "POST",
-      body: JSON.stringify({ name, budget_usd: budgetUsd }),
+      body: JSON.stringify({
+        name,
+        budget_usd: budgetUsd,
+        ...(rateLimitPerMinute === undefined || rateLimitPerMinute === null
+          ? {}
+          : { rate_limit_per_minute: rateLimitPerMinute }),
+      }),
     }),
   requests: (params: { q?: string; status?: string; page: number; pageSize: number }) => {
     const query = new URLSearchParams({
@@ -325,4 +372,14 @@ export const api = {
       body: JSON.stringify(patch),
     }),
   runEvals: () => request<EvalList>("/evals/run", { method: "POST" }),
+  webhookDeliveries: (page = 1, pageSize = 10) =>
+    request<WebhookDeliveryPage>(
+      `/webhooks/deliveries?page=${page}&page_size=${pageSize}`,
+    ),
+  exportConfig: () => request<Record<string, unknown>>("/admin/config/export"),
+  importConfig: (config: unknown) =>
+    request<ConfigImportSummary>("/admin/config/import", {
+      method: "POST",
+      body: JSON.stringify(config),
+    }),
 };

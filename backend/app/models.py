@@ -29,6 +29,10 @@ class Project(Base):
     # so they can re-arm when the month rolls over.
     budget_alert_period = Column(String(7), nullable=True)
     webhook_url = Column(String(500), nullable=True)
+    # Per-project rate limit override, requests per minute per API key.
+    # NULL uses the global RATE_LIMIT_PER_MINUTE default; 0 means this
+    # project's keys are unlimited even when a global limit is set.
+    rate_limit_per_minute = Column(Integer, nullable=True)
     # Set once each budget alert has been delivered, so crossing a
     # threshold alerts once instead of on every later request.
     budget_alert_80_sent = Column(Boolean, default=False, nullable=False)
@@ -166,3 +170,34 @@ class RoutingSettings(Base):
     cheap_keywords = Column(Text, nullable=False, default="[]")
     updated_at = Column(DateTime(timezone=True), default=utcnow,
                         onupdate=utcnow)
+
+
+class WebhookDelivery(Base):
+    """One budget-alert webhook attempt, kept for audit.
+
+    Every attempt is recorded, delivered or not: which project and
+    threshold, which budget period it belonged to, and either the HTTP
+    status code the receiver answered with or the error that stopped
+    the delivery. The webhook URL itself is not stored here; it lives
+    on the project and may carry a secret token.
+    """
+    __tablename__ = "webhook_deliveries"
+    __table_args__ = (
+        Index("ix_webhook_deliveries_project_attempted",
+              "project_id", "attempted_at"),
+        Index("ix_webhook_deliveries_attempted_id", "attempted_at", "id"),
+    )
+    id = Column(Integer, primary_key=True)
+    project_id = Column(Integer, ForeignKey("projects.id"), nullable=False,
+                        index=True)
+    threshold_pct = Column(Integer, nullable=False)  # 80 | 100
+    # "none" (lifetime) or "monthly", copied from the project.
+    budget_period = Column(String(20), nullable=False, default="none")
+    # "YYYY-MM" for monthly projects; NULL for lifetime budgets.
+    period = Column(String(7), nullable=True)
+    success = Column(Boolean, default=False, nullable=False)
+    status_code = Column(Integer, nullable=True)
+    error = Column(Text, nullable=True)
+    attempted_at = Column(DateTime(timezone=True), default=utcnow,
+                          index=True)
+    project = relationship("Project")

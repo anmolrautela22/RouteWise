@@ -13,6 +13,7 @@ import {
   type RequestDetail,
   type RequestPage,
   type RoutingSettings,
+  type WebhookDelivery,
 } from "./api";
 
 const money = (value: number) => `$${value.toFixed(6)}`;
@@ -47,6 +48,8 @@ export default function App() {
   const [purgeDays, setPurgeDays] = useState("90");
   const [confirmPurge, setConfirmPurge] = useState(false);
   const [notice, setNotice] = useState("");
+  const [deliveries, setDeliveries] = useState<WebhookDelivery[]>([]);
+  const [demoRateLimit, setDemoRateLimit] = useState("");
 
   useEffect(() => {
     const sync = () => setHasAdminToken(Boolean(storedAdminToken()));
@@ -57,7 +60,7 @@ export default function App() {
   const refresh = useCallback(async () => {
     try {
       const [summaryData, requestData, evalData, dailyData, modelData,
-             historyData, routingData] = await Promise.all([
+             historyData, routingData, deliveryData] = await Promise.all([
         api.summary(),
         api.requests({ q: search, status, page, pageSize: 10 }),
         api.evals(),
@@ -65,6 +68,7 @@ export default function App() {
         api.models(),
         api.evalHistory(20),
         api.routingSettings(),
+        api.webhookDeliveries(1, 10),
       ]);
       setSummary(summaryData);
       setRequests(requestData);
@@ -72,6 +76,7 @@ export default function App() {
       setDaily(dailyData.days);
       setModels(modelData.models);
       setEvalHistory(historyData.runs);
+      setDeliveries(deliveryData.items);
       // Load the routing editor once; refreshes must not wipe edits
       // that have not been saved yet.
       setRouting((previous) => {
@@ -103,9 +108,17 @@ export default function App() {
   }, [keyProjectId, loadKeys, summary?.total_requests]);
 
   async function createDemoProject() {
+    const trimmed = demoRateLimit.trim();
+    const rateLimit = trimmed === "" ? null : Number(trimmed);
+    if (rateLimit !== null &&
+        (!Number.isInteger(rateLimit) || rateLimit < 0)) {
+      setError("Rate limit must be a whole number of requests per minute, " +
+               "0 for unlimited, or blank for the global default.");
+      return;
+    }
     setBusy(true);
     try {
-      const project = await api.createProject("demo", 1.0);
+      const project = await api.createProject("demo", 1.0, rateLimit);
       setApiKey(project.api_key);
       localStorage.setItem("routewise_key", project.api_key);
       setKeyProjectId(project.id);
@@ -264,6 +277,51 @@ export default function App() {
     }
   }
 
+  async function exportConfig() {
+    setBusy(true);
+    try {
+      const config = await api.exportConfig();
+      const url = URL.createObjectURL(new Blob(
+        [JSON.stringify(config, null, 2)], { type: "application/json" }));
+      const link = document.createElement("a");
+      link.href = url;
+      link.download = "routewise-config.json";
+      link.click();
+      URL.revokeObjectURL(url);
+      setNotice("Configuration exported. It holds no keys or webhook URLs.");
+      setError("");
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Config export failed.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function importConfigFile(file: File) {
+    setBusy(true);
+    try {
+      const parsed: unknown = JSON.parse(await file.text());
+      const summary = await api.importConfig(parsed);
+      const modelNames = summary.models_updated
+        .map((model) => `${model.name} (${model.changes.join(", ")})`)
+        .join("; ");
+      setNotice(
+        `Config imported. Routing ${summary.routing_updated
+          ? `updated (${summary.routing_changes.join(", ")})`
+          : "unchanged"}. ` +
+        (modelNames ? `Models updated: ${modelNames}. ` : "No model changes. ") +
+        `${summary.projects_ignored} exported project(s) ignored; ` +
+        "projects and keys are never imported.");
+      setRouting(null);
+      await refresh();
+      setError("");
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Config import failed.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
   async function openDetail(id: number) {
     try {
       setDetail(await api.requestDetail(id));
@@ -353,7 +411,16 @@ export default function App() {
         <div className="panel">
           <h2>Try it</h2>
           {!apiKey && (
-            <button onClick={createDemoProject} disabled={busy}>Create demo project</button>
+            <>
+              <label className="muted">
+                Rate limit per minute for the demo project's key
+                (blank = global default, 0 = unlimited)
+                <input type="number" min="0" step="1" value={demoRateLimit}
+                       placeholder="Global default"
+                       onChange={(e) => setDemoRateLimit(e.target.value)} />
+              </label>
+              <button onClick={createDemoProject} disabled={busy}>Create demo project</button>
+            </>
           )}
           {apiKey && <p className="muted">Demo project key saved in this browser.</p>}
           <textarea value={prompt} onChange={(e) => setPrompt(e.target.value)} rows={4} />
@@ -379,13 +446,27 @@ export default function App() {
 
         <div className="panel">
           <h2>Model mix</h2>
-          {(summary?.model_mix ?? []).map((mix) => (
-            <div className="bar-row" key={mix.model}>
-              <span>{mix.model} <em>{mix.tier}</em></span>
-              <div className="bar"><div style={{ width: `${(mix.requests / maxModelRequests) * 100}%` }} /></div>
-              <span>{mix.requests}</span>
-            </div>
-          ))}
+          {(summary?.model_mix ?? []).map((mix) => {
+            const tokens = summary?.tokens_by_model.find(
+              (row) => row.model === mix.model);
+            return (
+              <div key={mix.model}>
+                <div className="bar-row">
+                  <span>{mix.model} <em>{mix.tier}</em></span>
+                  <div className="bar"><div style={{ width: `${(mix.requests / maxModelRequests) * 100}%` }} /></div>
+                  <span>{mix.requests}</span>
+                </div>
+                {tokens && (
+                  <p className="muted" style={{ margin: "0 0 8px" }}>
+                    {tokens.input_tokens.toLocaleString()} tokens in ·{" "}
+                    {tokens.output_tokens.toLocaleString()} out ·{" "}
+                    {tokens.total_tokens.toLocaleString()} total
+                    (provider-answered requests only)
+                  </p>
+                )}
+              </div>
+            );
+          })}
           {summary?.model_mix.length === 0 && <p className="muted">No requests yet. Send one from Try it.</p>}
           <h2>Budget usage</h2>
           {(summary?.spend_by_project ?? []).map((project) => (
@@ -395,12 +476,66 @@ export default function App() {
                 {project.budget_period === "monthly" && (
                   <em> monthly{project.budget_period_start ? ` since ${project.budget_period_start}` : ""}</em>
                 )}
+                <em>
+                  {" · "}
+                  {project.rate_limit_per_minute === null
+                    ? "global rate limit"
+                    : project.rate_limit_per_minute === 0
+                      ? "unlimited rate"
+                      : `${project.rate_limit_per_minute} req/min per key`}
+                </em>
               </span>
               <div className="bar budget"><div style={{ width: `${Math.min(100, project.budget_used_pct)}%` }} /></div>
               <span>{money(project.spent_usd)} / {money(project.budget_usd)}</span>
             </div>
           ))}
         </div>
+      </section>
+
+      <section className="panel" style={{ marginBottom: 14 }}>
+        <h2>Budget alert deliveries</h2>
+        <p className="muted">
+          Every webhook attempt, newest first, delivered or not. A failed
+          row shows the receiver's status code or the error, so a silent
+          alert is visible instead of a mystery.
+        </p>
+        {deliveries.length === 0 ? (
+          <p className="muted">
+            No deliveries yet. They appear when a project with a webhook
+            crosses 80% or 100% of its budget.
+          </p>
+        ) : (
+          <table>
+            <thead>
+              <tr>
+                <th>Project</th><th>Threshold</th><th>Period</th>
+                <th>Result</th><th>Attempted</th>
+              </tr>
+            </thead>
+            <tbody>
+              {deliveries.map((delivery) => (
+                <tr key={delivery.id}>
+                  <td>{delivery.project}</td>
+                  <td>{delivery.threshold_pct}%</td>
+                  <td>{delivery.period ?? "lifetime"}</td>
+                  <td>
+                    {delivery.success
+                      ? `Delivered${delivery.status_code ? ` · HTTP ${delivery.status_code}` : ""}`
+                      : `Failed${delivery.status_code ? ` · HTTP ${delivery.status_code}` : ""}`}
+                    {!delivery.success && delivery.error && (
+                      <div className="muted">{delivery.error}</div>
+                    )}
+                  </td>
+                  <td>
+                    {delivery.attempted_at
+                      ? new Date(delivery.attempted_at).toLocaleString()
+                      : "—"}
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        )}
       </section>
 
       <section className="panel" style={{ marginBottom: 14 }}>
@@ -625,6 +760,30 @@ export default function App() {
           </tbody>
         </table>
         {models.length === 0 && <p className="muted">No models in the catalogue yet.</p>}
+      </section>
+
+      <section className="panel" style={{ marginBottom: 14 }}>
+        <h2>Configuration</h2>
+        <p className="muted">
+          Export the routing rules, model catalogue with estimated prices,
+          and project definitions as JSON, or import a file exported
+          earlier. Exports hold no API keys and no webhook URLs, and
+          importing never creates projects or keys; it applies routing
+          settings and model pricing/enabled state only.
+        </p>
+        <p>
+          <button onClick={exportConfig} disabled={busy}>Export configuration</button>{" "}
+          <label className="muted">
+            Import:{" "}
+            <input type="file" accept="application/json,.json" disabled={busy}
+                   style={{ width: "auto", display: "inline-block", marginBottom: 0 }}
+                   onChange={(e) => {
+                     const file = e.target.files?.[0];
+                     if (file) void importConfigFile(file);
+                     e.target.value = "";
+                   }} />
+          </label>
+        </p>
       </section>
 
       <section className="panel" style={{ marginBottom: 14 }}>

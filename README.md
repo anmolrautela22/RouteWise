@@ -45,8 +45,11 @@ saved, latency, model mix, and budget usage.
   `GET /health/ready` also checks the database and reports the cache
   mode and each provider's circuit state, without any secrets.
 - **Dashboard.** Estimated cost versus premium-only routing, latency
-  p50/p95, model mix, budget usage, and a searchable, filterable,
-  paginated request explorer.
+  p50/p95, model mix with input/output token totals per model beside
+  it, budget usage, and a searchable, filterable, paginated request
+  explorer. Token totals count provider-answered requests only;
+  cache hits reuse an earlier answer and consume no new tokens, so
+  counting them would double-count.
 - **Mock providers by default.** The whole system runs with deterministic
   mock answers and no API keys. Real Groq/Gemini calls happen only when
   `ROUTEWISE_MOCK=0` and the matching key is in the environment.
@@ -56,7 +59,12 @@ saved, latency, model mix, and budget usage.
 - **Rate limiting.** Each API key gets a request budget per minute
   (60 by default, `RATE_LIMIT_PER_MINUTE` to change, 0 to disable).
   Over the limit, the gateway answers 429 with a `Retry-After` header
-  instead of spending money.
+  instead of spending money. A project can carry its own limit:
+  create it with `"rate_limit_per_minute": 120` and that project's
+  keys use 120 instead of the global default, or `0` for unlimited
+  even when a global limit is set. Leaving it out keeps the global
+  default. The dashboard shows each project's limit next to its
+  budget, and the demo project form takes one too.
 - **Tier override.** Callers who already know what a request needs can
   send `"tier": "cheap"` or `"tier": "strong"`; the default `"auto"`
   lets the complexity rules decide. The override is logged as the
@@ -99,7 +107,12 @@ saved, latency, model mix, and budget usage.
 - **Budget alerts.** Give a project a `webhook_url` and RouteWise POSTs
   a small JSON alert when estimated spend crosses 80% and 100% of its
   budget, once per threshold. A failing webhook never breaks a chat
-  response.
+  response. Every attempt is written to a delivery log
+  (`GET /webhooks/deliveries`, filterable by project and paginated,
+  plus a Budget alert deliveries panel on the dashboard): project,
+  threshold, budget period, and either the receiver's HTTP status
+  code or the error that stopped delivery. Webhook URLs are not
+  stored in the log, since they can carry secret tokens.
 - **Monthly budgets.** Create a project with
   `"budget_period": "monthly"` and its budget applies to the current
   UTC calendar month instead of all time: last month's spend stops
@@ -137,6 +150,18 @@ saved, latency, model mix, and budget usage.
   validation, the dashboard has a Routing rules panel, and changes
   apply to new requests right away. Defaults reproduce the original
   built-in rules, and every decision still logs its reason.
+- **Config export and import.** `GET /admin/config/export` downloads
+  the routing settings, the model catalogue with estimated pricing
+  and enabled state, and project definitions (name, budget, period,
+  rate limit) as JSON. It contains no API keys, no provider keys, no
+  admin token, and no webhook URLs, since those can carry secrets.
+  `POST /admin/config/import` applies routing settings and model
+  pricing/enabled state from such a file, matched by model name,
+  validated as a whole before anything changes, and replies with a
+  summary of exactly what changed; importing the same file twice
+  changes nothing the second time. The exported project list is
+  reference only: projects and keys are never imported, whatever the
+  file says. The dashboard's Configuration panel does both.
 - **Evaluation history.** `GET /evals/history` returns past runs oldest
   first. The dashboard charts routed versus premium-only quality per
   run pair with estimated costs in a table, so a routing-rule change
@@ -318,7 +343,10 @@ npm run build
 - Rate limiting is in-memory and per gateway process. A multi-instance
   deploy would move it to Redis, where the prompt cache already lives.
 - Budget alerts fire on estimated spend, so they inherit the pricing
-  estimate caveat above.
+  estimate caveat above. Delivery is best-effort with no retries: a
+  failed attempt is recorded in the delivery log and the threshold
+  stays unmarked, so the next request that crosses it tries again,
+  but nothing queues alerts while the gateway is down.
 - Monthly budgets follow the UTC calendar month, and the alert flags
   re-arm lazily on the first request of the new month rather than on
   a timer. A project near a timezone boundary can see its budget
@@ -359,6 +387,10 @@ npm run build
   instances, an edit refreshes the instance that served it; the others
   pick it up on restart. The same in-memory caveat as the rate limiter
   and circuit breaker applies.
+- Config import is deliberately narrow: it cannot create projects,
+  keys, models, or providers, and it will not touch webhook URLs.
+  Moving to a fresh gateway still means recreating projects and
+  keys there, then importing routing and catalogue settings.
 - Purging is permanent and also removes the purged rows from spend and
   savings totals, since those are computed from the log. Export a CSV
   first if the history matters.
