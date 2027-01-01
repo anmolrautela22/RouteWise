@@ -25,10 +25,12 @@ from .models import (ApiKey, EvalRun, Model, ModelPricing, Project, Provider,
 from .providers import ProviderError, call_model
 from .ratelimit import limiter
 from .webhooks import crossed_thresholds, send_budget_alert
-from .routing import classify, estimate_tokens
+from .routing import (classify, estimate_tokens, get_routing_config,
+                      save_routing_config)
 from .schemas import (ApiKeyOut, ApiKeyRotated, ChatRequest, ChatResponse,
                       ModelPatch, OpenAIChatRequest, ProjectCreate,
-                      ProjectCreated, ProjectOut)
+                      ProjectCreated, ProjectOut, PurgeRequests,
+                      RoutingSettingsPatch)
 from .similarity import similarity_cache
 from .security import generate_api_key, hash_api_key
 
@@ -41,12 +43,13 @@ async def lifespan(_app):
     db = SessionLocal()
     try:
         seed_catalog(db)
+        get_routing_config(db)
     finally:
         db.close()
     yield
 
 
-app = FastAPI(title="RouteWise", version="0.6.0", lifespan=lifespan)
+app = FastAPI(title="RouteWise", version="0.7.0", lifespan=lifespan)
 app.add_middleware(CORSMiddleware, allow_origins=settings.cors_origins,
                    allow_methods=["*"], allow_headers=["*"])
 
@@ -89,7 +92,8 @@ ADMIN = [Depends(require_admin)]
 
 @app.get("/health")
 def health():
-    return {"status": "ok", "version": "0.6.0", "mock_mode": settings.mock_mode,
+    return {"status": "ok", "version": "0.7.0", "mock_mode": settings.mock_mode,
+            "log_prompts": settings.log_prompts,
             "database": "postgresql" if settings.database_url.startswith("postgres") else "sqlite"}
 
 
@@ -114,7 +118,7 @@ def health_ready(db: Session = Depends(get_db)):
                                    "cooldown_remaining_seconds": 0.0})
     return {
         "status": "ready" if database_ok else "not_ready",
-        "version": "0.6.0",
+        "version": "0.7.0",
         "mock_mode": settings.mock_mode,
         "database": {
             "kind": "postgresql" if settings.database_url.startswith("postgres") else "sqlite",
@@ -311,6 +315,16 @@ def premium_model(db):
 
 
 def log_request(db, **kwargs):
+    if not settings.log_prompts:
+        # Privacy mode: keep the hash, drop the text. The preview is a
+        # short hash marker so lists and detail views show the request
+        # was redacted rather than pretending it was empty.
+        prompt_hash = kwargs.get("prompt_hash") or ""
+        kwargs["prompt_preview"] = (
+            f"[redacted sha256:{prompt_hash[:12]}]" if prompt_hash
+            else "[redacted]")
+        kwargs["prompt_text"] = None
+        kwargs["answer_text"] = None
     row = RequestLog(**kwargs)
     db.add(row)
     db.commit()
@@ -372,7 +386,7 @@ def execute_chat(db, project, api_key, prompt, tier_request, max_tokens,
         tier = forced_model.tier
         reason = f"{tier} model: {forced_model.name} requested by caller"
     elif tier_request == "auto":
-        tier, reason = classify(prompt)
+        tier, reason = classify(prompt, get_routing_config(db))
     else:
         tier = tier_request
         reason = f"{tier} model: tier override requested by caller"
@@ -834,7 +848,10 @@ def export_requests_csv(q: str = "", status: str = "", model: str = "",
             r.id,
             r.created_at.isoformat() if r.created_at else "",
             _csv_safe(project_name), _csv_safe(model_name), r.status,
-            str(r.cache_hit).lower(), _csv_safe(r.prompt_preview),
+            str(r.cache_hit).lower(),
+            # In privacy mode exports never carry prompt text, even for
+            # rows logged before LOG_PROMPTS was turned off.
+            _csv_safe(r.prompt_preview) if settings.log_prompts else "",
             _csv_safe(r.routing_reason), r.input_tokens, r.output_tokens,
             f"{r.estimated_cost_usd:.8f}", f"{r.premium_cost_usd:.8f}",
             f"{r.latency_ms:.2f}", _csv_safe(r.error),
@@ -872,8 +889,10 @@ def request_detail(request_id: int, db: Session = Depends(get_db)):
         "model": model.name if model else None,
         "provider": provider.name if provider else None,
         "tier": model.tier if model else None,
-        "prompt": r.prompt_text or r.prompt_preview,
-        "answer": r.answer_text or "",
+        "prompt": ((r.prompt_text or r.prompt_preview)
+                   if r.prompt_text is not None else None),
+        "answer": r.answer_text,
+        "redacted": r.prompt_text is None and r.answer_text is None,
         "prompt_preview": r.prompt_preview,
         "routing_reason": r.routing_reason,
         "fallback_chain": fallback_chain,
@@ -914,3 +933,81 @@ def list_evals(limit: int = Query(10, ge=1, le=50),
             .limit(limit).all())
     return {"runs": [run_summary(db, run) for run in runs],
             "mock_mode": settings.mock_mode}
+
+
+@app.post("/admin/purge-requests", dependencies=ADMIN)
+def purge_requests(payload: PurgeRequests, db: Session = Depends(get_db)):
+    """Retention purge: delete request-log rows older than the given age.
+
+    Only the log rows go; projects, keys, budgets, and evaluations stay.
+    Spend totals are computed from the log, so purging also removes
+    that history from dashboard cost totals.
+    """
+    cutoff = datetime.now(timezone.utc) - timedelta(
+        days=payload.older_than_days)
+    deleted = (db.query(RequestLog)
+               .filter(RequestLog.created_at < cutoff)
+               .delete(synchronize_session=False))
+    db.commit()
+    return {"deleted": int(deleted),
+            "older_than_days": payload.older_than_days,
+            "cutoff": cutoff.isoformat()}
+
+
+@app.get("/settings/routing", dependencies=ADMIN)
+def get_routing_settings(db: Session = Depends(get_db)):
+    """The editable routing rules currently in effect."""
+    return get_routing_config(db)
+
+
+@app.patch("/settings/routing", dependencies=ADMIN)
+def update_routing_settings(payload: RoutingSettingsPatch,
+                            db: Session = Depends(get_db)):
+    """Update routing thresholds and/or keyword lists.
+
+    The merged config is validated as a whole (medium below long, no
+    keyword on both lists), persisted, and cached, so the next request
+    in this process already routes by the new rules.
+    """
+    updates = payload.model_dump(exclude_unset=True)
+    if not updates:
+        raise HTTPException(
+            422, "Nothing to update: send at least one routing setting.")
+    config = {**get_routing_config(db), **updates}
+    if config["medium_prompt_chars"] >= config["long_prompt_chars"]:
+        raise HTTPException(
+            422, "medium_prompt_chars must be below long_prompt_chars.")
+    overlap = sorted(set(config["strong_keywords"])
+                     & set(config["cheap_keywords"]))
+    if overlap:
+        raise HTTPException(
+            422, "Keywords cannot be on both lists: " + ", ".join(overlap))
+    return save_routing_config(db, config)
+
+
+@app.get("/evals/history", dependencies=ADMIN)
+def eval_history(limit: int = Query(20, ge=2, le=100),
+                 db: Session = Depends(get_db)):
+    """Past evaluation runs, oldest first, for trend views.
+
+    Returns the most recent `limit` runs in chronological order so the
+    dashboard can chart routed versus premium-only quality and
+    estimated cost over time.
+    """
+    runs = (db.query(EvalRun)
+            .order_by(EvalRun.created_at.desc(), EvalRun.id.desc())
+            .limit(limit).all())
+    runs.reverse()
+    return {"runs": [{
+        "id": run.id,
+        "mode": run.mode,
+        "status": run.status,
+        "quality_score": (round(run.quality_score, 4)
+                          if run.quality_score is not None else None),
+        "prompt_count": run.prompt_count,
+        "passed_count": run.passed_count,
+        "estimated_cost_usd": round(run.total_cost_usd, 8),
+        "created_at": run.created_at.isoformat() if run.created_at else None,
+        "completed_at": (run.completed_at.isoformat()
+                         if run.completed_at else None),
+    } for run in runs], "mock_mode": settings.mock_mode}

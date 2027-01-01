@@ -16,6 +16,7 @@ from app.db import Base, SessionLocal, engine
 from app.catalog import seed_catalog
 from app.main import app
 from app.ratelimit import limiter
+from app.routing import clear_routing_cache
 from app.similarity import similarity_cache
 
 
@@ -30,6 +31,7 @@ def client():
     limiter.clear()
     breaker.clear()
     similarity_cache.clear()
+    clear_routing_cache()
     with TestClient(app) as test_client:
         yield test_client
 

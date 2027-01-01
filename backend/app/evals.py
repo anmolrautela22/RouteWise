@@ -21,7 +21,7 @@ from sqlalchemy import case, func
 from .catalog import estimate_cost, latest_pricing
 from .models import EvalResult, EvalRun, Model, Provider
 from .providers import ProviderError, call_model
-from .routing import classify
+from .routing import classify, get_routing_config
 
 PROMPTS_PATH = Path(__file__).parent / "data" / "eval_prompts.json"
 EVAL_MAX_TOKENS = 256
@@ -54,17 +54,18 @@ def premium_model(db):
     return db.query(Model).filter_by(is_premium_baseline=True).first()
 
 
-def _candidates(db, mode, prompt):
+def _candidates(db, mode, prompt, config=None):
     if mode == "premium_only":
         premium = premium_model(db)
         return ("premium", [premium] if premium and premium.enabled else [])
-    tier, _reason = classify(prompt)
+    tier, _reason = classify(prompt, config)
     return tier, models_for_tier(db, tier)
 
 
 def execute_run(db, run, prompts=None):
     """Run one queued EvalRun to completion and store every result."""
     prompts = prompts if prompts is not None else load_prompts()
+    routing_config = get_routing_config(db)
     run.status = "running"
     run.prompt_count = len(prompts)
     db.commit()
@@ -72,7 +73,7 @@ def execute_run(db, run, prompts=None):
     total_cost = 0.0
     try:
         for item in prompts:
-            tier, candidates = _candidates(db, run.mode, item["prompt"])
+            tier, candidates = _candidates(db, run.mode, item["prompt"], routing_config)
             answer, model_used, cost, error = "", None, 0.0, None
             for attempt, model in enumerate(candidates):
                 provider = db.query(Provider).filter_by(id=model.provider_id).first()

@@ -55,6 +55,12 @@ class Settings:
         os.getenv("SIMILARITY_CACHE_THRESHOLD", "0.92"))
     similarity_cache_max_entries = int(
         os.getenv("SIMILARITY_CACHE_MAX_ENTRIES", "500"))
+    # Prompt/answer logging. Default keeps full text in the request log
+    # for the detail view. LOG_PROMPTS=0 stores NULL prompt/answer and a
+    # short-hash preview instead; caches still hold answers (and, for
+    # near-duplicate matching, prompts) in memory or Redis.
+    log_prompts = os.getenv("LOG_PROMPTS", "1").strip().lower() not in (
+        "0", "false", "no", "off")
     cors_origins = [origin.strip() for origin in
                     os.getenv("CORS_ORIGINS", "http://localhost:5173").split(",")
                     if origin.strip()]

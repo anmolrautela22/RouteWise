@@ -134,6 +134,27 @@ export interface ModelInfo {
   prices_are_estimates: boolean;
 }
 
+export interface RoutingSettings {
+  long_prompt_chars: number;
+  medium_prompt_chars: number;
+  multi_question_count: number;
+  strong_score_threshold: number;
+  strong_keywords: string[];
+  cheap_keywords: string[];
+}
+
+export interface EvalHistoryRun {
+  id: number;
+  mode: "routed" | "premium_only";
+  status: string;
+  quality_score: number | null;
+  prompt_count: number;
+  passed_count: number;
+  estimated_cost_usd: number;
+  created_at: string | null;
+  completed_at: string | null;
+}
+
 export interface RequestDetail {
   id: number;
   project: string;
@@ -141,8 +162,9 @@ export interface RequestDetail {
   model: string | null;
   provider: string | null;
   tier: string | null;
-  prompt: string;
-  answer: string;
+  prompt: string | null;
+  answer: string | null;
+  redacted: boolean;
   routing_reason: string;
   fallback_chain: string[];
   status: string;
@@ -284,5 +306,20 @@ export const api = {
     }),
   requestDetail: (id: number) => request<RequestDetail>(`/requests/${id}`),
   evals: () => request<EvalList>("/evals"),
+  evalHistory: (limit = 20) =>
+    request<{ runs: EvalHistoryRun[]; mock_mode: boolean }>(
+      `/evals/history?limit=${limit}`,
+    ),
+  purgeRequests: (olderThanDays: number) =>
+    request<{ deleted: number; older_than_days: number; cutoff: string }>(
+      "/admin/purge-requests",
+      { method: "POST", body: JSON.stringify({ older_than_days: olderThanDays }) },
+    ),
+  routingSettings: () => request<RoutingSettings>("/settings/routing"),
+  patchRoutingSettings: (patch: Partial<RoutingSettings>) =>
+    request<RoutingSettings>("/settings/routing", {
+      method: "PATCH",
+      body: JSON.stringify(patch),
+    }),
   runEvals: () => request<EvalList>("/evals/run", { method: "POST" }),
 };

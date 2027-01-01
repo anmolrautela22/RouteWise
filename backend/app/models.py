@@ -92,9 +92,10 @@ class RequestLog(Base):
     prompt_preview = Column(String(200), nullable=False, default="")
     # Full prompt and answer, kept so the request detail view can show
     # exactly what was asked and answered. Older rows may leave these
-    # empty; the preview still covers those.
-    prompt_text = Column(Text, nullable=False, default="")
-    answer_text = Column(Text, nullable=False, default="")
+    # empty; the preview still covers those. With LOG_PROMPTS=0 both are
+    # stored as NULL and the preview carries only a short prompt hash.
+    prompt_text = Column(Text, nullable=True)
+    answer_text = Column(Text, nullable=True)
     # exact | similarity | "" when no cache served the request.
     cache_type = Column(String(20), nullable=False, default="")
     similarity = Column(Float, nullable=True)
@@ -141,3 +142,22 @@ class EvalResult(Base):
     tier = Column(String(20), nullable=False, default="")
     estimated_cost_usd = Column(Float, default=0.0, nullable=False)
     model_id = Column(Integer, ForeignKey("models.id"), nullable=True)
+
+
+class RoutingSettings(Base):
+    """Singleton row (id=1) with the editable routing rules.
+
+    Keyword lists are stored as JSON text. Defaults come from
+    app.routing.DEFAULT_ROUTING_CONFIG and reproduce the original
+    built-in complexity rules.
+    """
+    __tablename__ = "routing_settings"
+    id = Column(Integer, primary_key=True)
+    long_prompt_chars = Column(Integer, nullable=False, default=600)
+    medium_prompt_chars = Column(Integer, nullable=False, default=240)
+    multi_question_count = Column(Integer, nullable=False, default=3)
+    strong_score_threshold = Column(Integer, nullable=False, default=2)
+    strong_keywords = Column(Text, nullable=False, default="[]")
+    cheap_keywords = Column(Text, nullable=False, default="[]")
+    updated_at = Column(DateTime(timezone=True), default=utcnow,
+                        onupdate=utcnow)

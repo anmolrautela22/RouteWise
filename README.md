@@ -100,6 +100,30 @@ saved, latency, model mix, and budget usage.
   a small JSON alert when estimated spend crosses 80% and 100% of its
   budget, once per threshold. A failing webhook never breaks a chat
   response.
+- **Prompt-log privacy.** Set `LOG_PROMPTS=0` and the request log keeps
+  only a prompt hash: prompt and answer are stored as NULL, list
+  previews show a short hash marker, the detail view says the text was
+  not stored, and CSV exports leave prompt text blank (including rows
+  logged before the switch). Routing, budgets, and both caches keep
+  working; the caches still hold answers, and near-duplicate matching
+  still holds recent prompts, in memory or Redis.
+- **Retention purge.** `POST /admin/purge-requests` with
+  `{"older_than_days": 90}` deletes request-log rows older than that
+  and returns how many went. The dashboard's Requests panel has the
+  same control behind a confirm step. Projects, keys, and evaluations
+  are untouched, but dashboard cost totals are computed from the log,
+  so purged history leaves those totals too.
+- **Routing rules editor.** The complexity thresholds (medium and long
+  prompt lengths, question count, strong score threshold) and the
+  strong/cheap keyword lists live in the database, not the code.
+  `GET`/`PATCH /settings/routing` reads and updates them with
+  validation, the dashboard has a Routing rules panel, and changes
+  apply to new requests right away. Defaults reproduce the original
+  built-in rules, and every decision still logs its reason.
+- **Evaluation history.** `GET /evals/history` returns past runs oldest
+  first. The dashboard charts routed versus premium-only quality per
+  run pair with estimated costs in a table, so a routing-rule change
+  can be checked against earlier runs instead of memory.
 
 ## Architecture
 
@@ -285,6 +309,18 @@ npm run build
   traffic where a near answer is worse than a paid one. It is also
   in-memory per gateway process, so it starts empty on restart and is
   not shared between instances.
-- Full prompts and answers are stored in the request log so the detail
-  view can show them. Treat the database as containing your users'
-  text, and protect it (and the admin token) accordingly.
+- By default full prompts and answers are stored in the request log so
+  the detail view can show them. Treat the database as containing your
+  users' text, and protect it (and the admin token) accordingly.
+  `LOG_PROMPTS=0` keeps text out of the log, but it is not a full
+  privacy mode: the exact-prompt cache holds answers (in Redis when
+  configured), near-duplicate matching holds recent prompts in memory,
+  and the prompt hash can still confirm a guessed prompt. Turn the
+  caches off too if none of that is acceptable.
+- Routing-rule edits are cached per gateway process. With several
+  instances, an edit refreshes the instance that served it; the others
+  pick it up on restart. The same in-memory caveat as the rate limiter
+  and circuit breaker applies.
+- Purging is permanent and also removes the purged rows from spend and
+  savings totals, since those are computed from the log. Export a CSV
+  first if the history matters.

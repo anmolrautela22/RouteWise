@@ -94,3 +94,39 @@ class ModelPatch(BaseModel):
     input_usd_per_1m: float | None = Field(default=None, ge=0, le=100000)
     output_usd_per_1m: float | None = Field(default=None, ge=0, le=100000)
     enabled: bool | None = None
+
+
+class PurgeRequests(BaseModel):
+    """Delete request-log rows older than this many days."""
+    older_than_days: int = Field(ge=0, le=3650)
+
+
+def _clean_keywords(value):
+    if value is None:
+        return None
+    cleaned = []
+    for item in value:
+        word = " ".join(str(item).split()).lower()
+        if not word:
+            raise ValueError("keywords must not be empty")
+        if len(word) > 60:
+            raise ValueError("each keyword must be at most 60 characters")
+        if word not in cleaned:
+            cleaned.append(word)
+    return cleaned
+
+
+class RoutingSettingsPatch(BaseModel):
+    """Partial update of the routing rules; omitted fields keep their
+    current values. Keyword lists replace the stored list wholesale."""
+    long_prompt_chars: int | None = Field(default=None, ge=1, le=100000)
+    medium_prompt_chars: int | None = Field(default=None, ge=1, le=100000)
+    multi_question_count: int | None = Field(default=None, ge=1, le=50)
+    strong_score_threshold: int | None = Field(default=None, ge=1, le=20)
+    strong_keywords: list[str] | None = Field(default=None, max_length=100)
+    cheap_keywords: list[str] | None = Field(default=None, max_length=100)
+
+    @field_validator("strong_keywords", "cheap_keywords")
+    @classmethod
+    def _keywords_are_clean(cls, value):
+        return _clean_keywords(value)

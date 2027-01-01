@@ -7,10 +7,12 @@ import {
   type ChatResponse,
   type DailyUsage,
   type DashboardSummary,
+  type EvalHistoryRun,
   type EvalRun,
   type ModelInfo,
   type RequestDetail,
   type RequestPage,
+  type RoutingSettings,
 } from "./api";
 
 const money = (value: number) => `$${value.toFixed(6)}`;
@@ -38,6 +40,13 @@ export default function App() {
   const [models, setModels] = useState<ModelInfo[]>([]);
   const [priceDrafts, setPriceDrafts] = useState<Record<number, { input: string; output: string }>>({});
   const [detail, setDetail] = useState<RequestDetail | null>(null);
+  const [evalHistory, setEvalHistory] = useState<EvalHistoryRun[]>([]);
+  const [routing, setRouting] = useState<RoutingSettings | null>(null);
+  const [strongKeywords, setStrongKeywords] = useState("");
+  const [cheapKeywords, setCheapKeywords] = useState("");
+  const [purgeDays, setPurgeDays] = useState("90");
+  const [confirmPurge, setConfirmPurge] = useState(false);
+  const [notice, setNotice] = useState("");
 
   useEffect(() => {
     const sync = () => setHasAdminToken(Boolean(storedAdminToken()));
@@ -47,18 +56,30 @@ export default function App() {
 
   const refresh = useCallback(async () => {
     try {
-      const [summaryData, requestData, evalData, dailyData, modelData] = await Promise.all([
+      const [summaryData, requestData, evalData, dailyData, modelData,
+             historyData, routingData] = await Promise.all([
         api.summary(),
         api.requests({ q: search, status, page, pageSize: 10 }),
         api.evals(),
         api.daily(14),
         api.models(),
+        api.evalHistory(20),
+        api.routingSettings(),
       ]);
       setSummary(summaryData);
       setRequests(requestData);
       setEvalRuns(evalData.runs);
       setDaily(dailyData.days);
       setModels(modelData.models);
+      setEvalHistory(historyData.runs);
+      // Load the routing editor once; refreshes must not wipe edits
+      // that have not been saved yet.
+      setRouting((previous) => {
+        if (previous) return previous;
+        setStrongKeywords(routingData.strong_keywords.join(", "));
+        setCheapKeywords(routingData.cheap_keywords.join(", "));
+        return routingData;
+      });
       setError("");
     } catch (err) {
       setError(err instanceof Error ? err.message : "Could not reach the RouteWise API.");
@@ -195,6 +216,54 @@ export default function App() {
     }
   }
 
+  async function saveRouting() {
+    if (!routing) return;
+    const split = (text: string) =>
+      text.split(/[\n,]/).map((word) => word.trim()).filter(Boolean);
+    setBusy(true);
+    try {
+      const saved = await api.patchRoutingSettings({
+        long_prompt_chars: routing.long_prompt_chars,
+        medium_prompt_chars: routing.medium_prompt_chars,
+        multi_question_count: routing.multi_question_count,
+        strong_score_threshold: routing.strong_score_threshold,
+        strong_keywords: split(strongKeywords),
+        cheap_keywords: split(cheapKeywords),
+      });
+      setRouting(saved);
+      setStrongKeywords(saved.strong_keywords.join(", "));
+      setCheapKeywords(saved.cheap_keywords.join(", "));
+      setNotice("Routing rules saved. New requests use them right away.");
+      setError("");
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Could not save routing rules.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function purgeOldRequests() {
+    const days = Number(purgeDays);
+    if (!Number.isInteger(days) || days < 0 || days > 3650) {
+      setError("Purge age must be a whole number of days between 0 and 3650.");
+      return;
+    }
+    setBusy(true);
+    try {
+      const result = await api.purgeRequests(days);
+      setConfirmPurge(false);
+      setNotice(
+        `Purged ${result.deleted} request${result.deleted === 1 ? "" : "s"} ` +
+        `older than ${result.older_than_days} days.`,
+      );
+      await refresh();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Purge failed.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
   async function openDetail(id: number) {
     try {
       setDetail(await api.requestDetail(id));
@@ -206,6 +275,14 @@ export default function App() {
   const maxModelRequests = Math.max(1, ...(summary?.model_mix.map((m) => m.requests) ?? [1]));
   const latestRouted = evalRuns.find((run) => run.mode === "routed" && run.status === "completed");
   const latestPremium = evalRuns.find((run) => run.mode === "premium_only" && run.status === "completed");
+  const evalPairs: { routed: EvalHistoryRun; premium: EvalHistoryRun }[] = [];
+  for (let i = 0; i + 1 < evalHistory.length; i += 1) {
+    if (evalHistory[i].mode === "routed" &&
+        evalHistory[i + 1].mode === "premium_only") {
+      evalPairs.push({ routed: evalHistory[i], premium: evalHistory[i + 1] });
+      i += 1;
+    }
+  }
   const evalSavingPct =
     latestRouted && latestPremium && latestPremium.estimated_cost_usd > 0
       ? (100 * (latestPremium.estimated_cost_usd - latestRouted.estimated_cost_usd)) /
@@ -226,6 +303,7 @@ export default function App() {
       </header>
 
       {error && <div className="error">{error}</div>}
+      {notice && <div className="notice">{notice}</div>}
 
       <section className="cards">
         <div className="card"><span>Requests</span><strong>{summary?.total_requests ?? 0}</strong></div>
@@ -390,6 +468,102 @@ export default function App() {
       </section>
 
       <section className="panel" style={{ marginBottom: 14 }}>
+        <h2>Evaluation history</h2>
+        <p className="muted">
+          Past runs, oldest first. Each pair is one routed run and the
+          premium-only run beside it; bars show quality, the table shows
+          estimated cost.
+        </p>
+        {evalPairs.length === 0 ? (
+          <p className="muted">No evaluation pairs yet. Run one above and it lands here.</p>
+        ) : (
+          <>
+            <div className="history-chart">
+              {evalPairs.map((pair) => (
+                <div className="history-col" key={pair.routed.id}
+                     title={`${pair.routed.created_at ? new Date(pair.routed.created_at).toLocaleString() : ""} routed ${Math.round((pair.routed.quality_score ?? 0) * 100)}% vs premium ${Math.round((pair.premium.quality_score ?? 0) * 100)}%`}>
+                  <div className="history-bars">
+                    <div className="history-routed"
+                         style={{ height: `${(pair.routed.quality_score ?? 0) * 100}%` }} />
+                    <div className="history-premium"
+                         style={{ height: `${(pair.premium.quality_score ?? 0) * 100}%` }} />
+                  </div>
+                  <span className="daily-label">
+                    {pair.routed.created_at ? pair.routed.created_at.slice(5, 10) : ""}
+                  </span>
+                </div>
+              ))}
+            </div>
+            <p className="muted">Light bar: routed quality. Green bar: premium-only quality.</p>
+            <table>
+              <thead>
+                <tr>
+                  <th>Run</th><th>Routed quality</th><th>Premium quality</th>
+                  <th>Routed est. cost</th><th>Premium est. cost</th>
+                </tr>
+              </thead>
+              <tbody>
+                {[...evalPairs].reverse().map((pair) => (
+                  <tr key={pair.routed.id}>
+                    <td>{pair.routed.created_at
+                      ? new Date(pair.routed.created_at).toLocaleString() : "—"}</td>
+                    <td>{Math.round((pair.routed.quality_score ?? 0) * 100)}% · {pair.routed.passed_count}/{pair.routed.prompt_count}</td>
+                    <td>{Math.round((pair.premium.quality_score ?? 0) * 100)}% · {pair.premium.passed_count}/{pair.premium.prompt_count}</td>
+                    <td>{money(pair.routed.estimated_cost_usd)}</td>
+                    <td>{money(pair.premium.estimated_cost_usd)}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </>
+        )}
+      </section>
+
+      <section className="panel" style={{ marginBottom: 14 }}>
+        <h2>Routing rules</h2>
+        <p className="muted">
+          How auto routing decides. Longer prompts, more questions, and
+          strong keywords add score; cheap keywords pull it back down.
+          At the strong score threshold, the request goes to a strong
+          model. Changes apply to new requests right away.
+        </p>
+        {routing ? (
+          <>
+            <div className="routing-grid">
+              <label>Medium prompt over (characters)
+                <input type="number" min="1" value={routing.medium_prompt_chars}
+                       onChange={(e) => setRouting({ ...routing, medium_prompt_chars: Number(e.target.value) })} />
+              </label>
+              <label>Long prompt over (characters)
+                <input type="number" min="1" value={routing.long_prompt_chars}
+                       onChange={(e) => setRouting({ ...routing, long_prompt_chars: Number(e.target.value) })} />
+              </label>
+              <label>Multiple questions at
+                <input type="number" min="1" value={routing.multi_question_count}
+                       onChange={(e) => setRouting({ ...routing, multi_question_count: Number(e.target.value) })} />
+              </label>
+              <label>Strong score threshold
+                <input type="number" min="1" value={routing.strong_score_threshold}
+                       onChange={(e) => setRouting({ ...routing, strong_score_threshold: Number(e.target.value) })} />
+              </label>
+            </div>
+            <label className="routing-label">Strong keywords, comma separated
+              <textarea rows={3} value={strongKeywords}
+                        onChange={(e) => setStrongKeywords(e.target.value)} />
+            </label>
+            <label className="routing-label">Cheap keywords, comma separated
+              <textarea rows={2} value={cheapKeywords}
+                        placeholder="None by default. Add words that should stay cheap."
+                        onChange={(e) => setCheapKeywords(e.target.value)} />
+            </label>
+            <button onClick={saveRouting} disabled={busy}>Save routing rules</button>
+          </>
+        ) : (
+          <p className="muted">Loading routing rules.</p>
+        )}
+      </section>
+
+      <section className="panel" style={{ marginBottom: 14 }}>
         <h2>Models</h2>
         <p className="muted">
           The catalogue routing chooses from. Prices are estimates in dollars
@@ -525,6 +699,26 @@ export default function App() {
           </button>
           <span className="muted"> Exports the current search and status filter.</span>
         </p>
+        <div className="purge-row">
+          <span>Delete log rows older than</span>
+          <input type="number" min="0" max="3650" value={purgeDays}
+                 aria-label="Purge age in days"
+                 onChange={(e) => { setPurgeDays(e.target.value); setConfirmPurge(false); }} />
+          <span>days</span>
+          {!confirmPurge ? (
+            <button disabled={busy} onClick={() => setConfirmPurge(true)}>
+              Purge old requests
+            </button>
+          ) : (
+            <>
+              <span className="muted">
+                This permanently deletes those rows and their cost history.
+              </span>
+              <button disabled={busy} onClick={purgeOldRequests}>Confirm purge</button>
+              <button disabled={busy} onClick={() => setConfirmPurge(false)}>Cancel</button>
+            </>
+          )}
+        </div>
         <table>
           <thead>
             <tr><th>Prompt</th><th>Model</th><th>Status</th><th>Tokens</th><th>Est. cost</th><th>Latency</th><th>Why this model</th></tr>
@@ -571,9 +765,17 @@ export default function App() {
               {detail.created_at && ` · ${new Date(detail.created_at).toLocaleString()}`}
             </p>
             <h3>Prompt</h3>
-            <p className="drawer-text">{detail.prompt}</p>
+            <p className="drawer-text">
+              {detail.redacted
+                ? "Not stored. Prompt logging is off (LOG_PROMPTS=0), so only the hash was kept."
+                : detail.prompt}
+            </p>
             <h3>Answer</h3>
-            <p className="drawer-text">{detail.answer || "No answer was returned."}</p>
+            <p className="drawer-text">
+              {detail.redacted
+                ? "Not stored, same as the prompt."
+                : detail.answer || "No answer was returned."}
+            </p>
             <h3>Why this model</h3>
             <p className="drawer-text">{detail.routing_reason}</p>
             {detail.fallback_chain.length > 0 && (
