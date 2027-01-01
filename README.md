@@ -100,6 +100,23 @@ saved, latency, model mix, and budget usage.
   a small JSON alert when estimated spend crosses 80% and 100% of its
   budget, once per threshold. A failing webhook never breaks a chat
   response.
+- **Monthly budgets.** Create a project with
+  `"budget_period": "monthly"` and its budget applies to the current
+  UTC calendar month instead of all time: last month's spend stops
+  blocking requests, budget alerts re-arm for the new month, and the
+  dashboard shows this month's spend next to the lifetime total. The
+  default `"none"` keeps the lifetime budget.
+- **Client examples.** `examples/python_client.py` and
+  `examples/javascript_client.mjs` use only the standard library and
+  built-in `fetch`: project creation, chat, completions, streaming,
+  and error handling, with the base URL and key read from the
+  environment. No packages to install and no real keys in the code.
+- **Load test.** `scripts/load_test.py` (standard library only) drives
+  a running gateway at a chosen request count and concurrency and
+  reports p50/p95/p99 latency, error rate, and cache hit rate.
+- **API docs.** `/docs` groups every endpoint by area with summaries
+  and request examples, so the API reads like a product, not a pile
+  of routes.
 - **Prompt-log privacy.** Set `LOG_PROMPTS=0` and the request log keeps
   only a prompt hash: prompt and answer are stored as NULL, list
   previews show a short hash marker, the detail view says the text was
@@ -137,8 +154,9 @@ saved, latency, model mix, and budget usage.
 
 - `worker/` — a small separate service that runs evaluation batches in
   the background so slow quality checks never block live requests.
-- `scripts/` — seed demo traffic, seed large request volumes, and
-  benchmark the dashboard queries.
+- `scripts/` — seed demo traffic, seed large request volumes,
+  benchmark the dashboard queries, and load test a running gateway.
+- `examples/` — dependency-free Python and JavaScript clients.
 
 ## Run with Docker
 
@@ -260,6 +278,22 @@ Reproduce with `python scripts/seed_requests.py --count 20000` then
 predict PostgreSQL; they show the aggregate queries stay in SQL
 instead of loading the table into Python.
 
+Load test over real HTTP on the same sandbox, fresh SQLite database
+in WAL mode, mock providers, rate limit disabled for the run
+(`RATE_LIMIT_PER_MINUTE=0`), prompts cycling through a pool of 10 so
+repeats hit the cache:
+
+| Requests | Concurrency | Throughput | p50 | p95 | p99 | Errors | Cache hits |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| 200 | 10 | 168.5 req/s | 52.41 ms | 110.76 ms | 173.53 ms | 0% | 95% |
+
+Reproduce with the gateway running, then
+`python scripts/load_test.py --requests 200 --concurrency 10`.
+Mock answers return instantly, so this measures gateway overhead,
+caching, and request logging, not provider latency. SQLite runs in
+WAL mode with a busy timeout; a busy production deploy belongs on
+PostgreSQL.
+
 ## Tests
 
 ```powershell
@@ -285,6 +319,10 @@ npm run build
   deploy would move it to Redis, where the prompt cache already lives.
 - Budget alerts fire on estimated spend, so they inherit the pricing
   estimate caveat above.
+- Monthly budgets follow the UTC calendar month, and the alert flags
+  re-arm lazily on the first request of the new month rather than on
+  a timer. A project near a timezone boundary can see its budget
+  reset in the middle of its local evening.
 - The OpenAI-compatible endpoint covers chat completions only: no
   tools or embeddings, and `temperature` is accepted but ignored.
   Multi-turn messages are flattened into one prompt. Streaming frames

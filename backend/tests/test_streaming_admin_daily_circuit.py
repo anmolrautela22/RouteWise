@@ -39,6 +39,8 @@ def test_streaming_sse_framing_and_single_log(client, project):
     answer = "".join(c["choices"][0]["delta"].get("content", "")
                      for c in chunks)
     assert answer.startswith("[mock:")
+    # Chunks join back with their spaces intact.
+    assert "] Deterministic mock answer" in answer
     final = chunks[-1]
     assert final["choices"][0]["finish_reason"] == "stop"
     assert final["usage"]["total_tokens"] > 0

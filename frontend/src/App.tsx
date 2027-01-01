@@ -390,7 +390,12 @@ export default function App() {
           <h2>Budget usage</h2>
           {(summary?.spend_by_project ?? []).map((project) => (
             <div className="bar-row" key={project.id}>
-              <span>{project.name}</span>
+              <span>
+                {project.name}
+                {project.budget_period === "monthly" && (
+                  <em> monthly{project.budget_period_start ? ` since ${project.budget_period_start}` : ""}</em>
+                )}
+              </span>
               <div className="bar budget"><div style={{ width: `${Math.min(100, project.budget_used_pct)}%` }} /></div>
               <span>{money(project.spent_usd)} / {money(project.budget_usd)}</span>
             </div>

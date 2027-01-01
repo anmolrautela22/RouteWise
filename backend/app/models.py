@@ -23,6 +23,11 @@ class Project(Base):
     name = Column(String(120), nullable=False)
     owner_id = Column(Integer, ForeignKey("users.id"), nullable=True)
     budget_usd = Column(Float, nullable=False, default=1.0)
+    # none = lifetime budget; monthly = budget resets each UTC month.
+    budget_period = Column(String(20), nullable=False, default="none")
+    # "YYYY-MM" the alert flags below belong to (monthly projects only),
+    # so they can re-arm when the month rolls over.
+    budget_alert_period = Column(String(7), nullable=True)
     webhook_url = Column(String(500), nullable=True)
     # Set once each budget alert has been delivered, so crossing a
     # threshold alerts once instead of on every later request.

@@ -4,7 +4,10 @@ export interface Project {
   id: number;
   name: string;
   budget_usd: number;
+  budget_period: string;
   spent_usd: number;
+  lifetime_spent_usd: number;
+  budget_period_start: string | null;
   budget_used_pct: number;
 }
 

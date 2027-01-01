@@ -11,9 +11,10 @@ from datetime import datetime, timedelta, timezone
 from fastapi import Depends, FastAPI, Header, HTTPException, Query
 from fastapi.responses import StreamingResponse
 from fastapi.middleware.cors import CORSMiddleware
-from sqlalchemy import case, func, text
+from sqlalchemy import case, func, or_, text
 from sqlalchemy.orm import Session
 
+from .budgets import ensure_alert_period, is_monthly, period_key, period_start
 from .cache import cache, cache_key
 from .circuit import breaker
 from .catalog import estimate_cost, latest_pricing, seed_catalog
@@ -49,21 +50,75 @@ async def lifespan(_app):
     yield
 
 
-app = FastAPI(title="RouteWise", version="0.7.0", lifespan=lifespan)
+OPENAPI_TAGS = [
+    {"name": "Chat",
+     "description": "Send prompts through the router. Per-project API "
+                    "key in the Authorization header."},
+    {"name": "Projects",
+     "description": "Projects, budgets, and their API keys."},
+    {"name": "Models",
+     "description": "The model catalogue: tiers, estimated prices, "
+                    "enabled state."},
+    {"name": "Dashboard",
+     "description": "Aggregates for the dashboard: spend, savings, "
+                    "latency, daily usage."},
+    {"name": "Requests",
+     "description": "The request log: search, detail, CSV export."},
+    {"name": "Evaluations",
+     "description": "Routed versus premium-only quality checks."},
+    {"name": "Settings",
+     "description": "Editable routing rules."},
+    {"name": "Admin",
+     "description": "Retention and other operator controls."},
+    {"name": "Health",
+     "description": "Liveness and readiness checks."},
+]
+
+app = FastAPI(
+    title="RouteWise",
+    version="0.8.0",
+    lifespan=lifespan,
+    description=(
+        "A cost-aware model router. Simple requests go to cheap models, "
+        "hard requests to strong models, and every decision is logged, "
+        "priced (estimated), and visible. Mock providers run by default, "
+        "so the whole API works with no provider keys."),
+    openapi_tags=OPENAPI_TAGS,
+)
 app.add_middleware(CORSMiddleware, allow_origins=settings.cors_origins,
                    allow_methods=["*"], allow_headers=["*"])
 
 
 
-def project_spent(db, project_id):
+def project_spent(db, project, now=None):
+    """Estimated spend counting against the budget right now.
+
+    Monthly projects count only the current UTC calendar month;
+    lifetime projects count everything in the log.
+    """
+    query = (db.query(func.coalesce(func.sum(RequestLog.estimated_cost_usd), 0.0))
+             .filter(RequestLog.project_id == project.id))
+    if is_monthly(project):
+        query = query.filter(RequestLog.created_at >= period_start(now))
+    return float(query.scalar())
+
+
+def project_lifetime_spent(db, project):
     return float(db.query(func.coalesce(func.sum(RequestLog.estimated_cost_usd), 0.0))
-                 .filter(RequestLog.project_id == project_id).scalar())
+                 .filter(RequestLog.project_id == project.id).scalar())
 
 
 def project_out(db, project):
-    spent = project_spent(db, project.id)
-    return {"id": project.id, "name": project.name, "budget_usd": project.budget_usd,
+    spent = project_spent(db, project)
+    monthly = is_monthly(project)
+    return {"id": project.id, "name": project.name,
+            "budget_usd": project.budget_usd,
+            "budget_period": project.budget_period or "none",
             "spent_usd": round(spent, 8),
+            "lifetime_spent_usd": round(
+                project_lifetime_spent(db, project) if monthly else spent, 8),
+            "budget_period_start": (period_start().date().isoformat()
+                                    if monthly else None),
             "budget_used_pct": round(100 * spent / project.budget_usd, 2) if project.budget_usd else 0.0,
             "webhook_url": project.webhook_url}
 
@@ -90,14 +145,16 @@ def require_admin(x_admin_token: str | None = Header(default=None,
 ADMIN = [Depends(require_admin)]
 
 
-@app.get("/health")
+@app.get("/health", tags=["Health"], summary="Liveness check")
 def health():
-    return {"status": "ok", "version": "0.7.0", "mock_mode": settings.mock_mode,
+    """Lightweight liveness probe for uptime checks."""
+    return {"status": "ok", "version": "0.8.0", "mock_mode": settings.mock_mode,
             "log_prompts": settings.log_prompts,
             "database": "postgresql" if settings.database_url.startswith("postgres") else "sqlite"}
 
 
-@app.get("/health/ready")
+@app.get("/health/ready", tags=["Health"],
+         summary="Readiness: database, cache mode, provider circuits")
 def health_ready(db: Session = Depends(get_db)):
     """Readiness: database reachable, cache mode, provider circuits.
 
@@ -118,7 +175,7 @@ def health_ready(db: Session = Depends(get_db)):
                                    "cooldown_remaining_seconds": 0.0})
     return {
         "status": "ready" if database_ok else "not_ready",
-        "version": "0.7.0",
+        "version": "0.8.0",
         "mock_mode": settings.mock_mode,
         "database": {
             "kind": "postgresql" if settings.database_url.startswith("postgres") else "sqlite",
@@ -135,8 +192,14 @@ def health_ready(db: Session = Depends(get_db)):
 
 
 @app.post("/projects", response_model=ProjectCreated, status_code=201,
-          dependencies=ADMIN)
+          dependencies=ADMIN, tags=["Projects"],
+          summary="Create a project and its first API key")
 def create_project(payload: ProjectCreate, db: Session = Depends(get_db)):
+    """Create a project with a budget and its first API key.
+
+    The key is shown once in this reply; only its hash is stored.
+    budget_period "monthly" makes the budget reset each UTC month.
+    """
     owner_id = None
     if payload.owner_email:
         user = db.query(User).filter_by(email=payload.owner_email).first()
@@ -145,8 +208,12 @@ def create_project(payload: ProjectCreate, db: Session = Depends(get_db)):
             db.add(user)
             db.flush()
         owner_id = user.id
-    project = Project(name=payload.name, budget_usd=payload.budget_usd, owner_id=owner_id,
-                      webhook_url=payload.webhook_url)
+    project = Project(
+        name=payload.name, budget_usd=payload.budget_usd, owner_id=owner_id,
+        budget_period=payload.budget_period,
+        budget_alert_period=(period_key()
+                             if payload.budget_period == "monthly" else None),
+        webhook_url=payload.webhook_url)
     db.add(project)
     db.flush()
     raw_key = generate_api_key()
@@ -156,8 +223,13 @@ def create_project(payload: ProjectCreate, db: Session = Depends(get_db)):
     return {**project_out(db, project), "api_key": raw_key}
 
 
-@app.get("/projects", response_model=list[ProjectOut], dependencies=ADMIN)
+@app.get("/projects", response_model=list[ProjectOut], dependencies=ADMIN,
+         tags=["Projects"], summary="List projects with budget usage")
 def list_projects(db: Session = Depends(get_db)):
+    """Every project with estimated spend against its budget.
+
+    Monthly projects report this month's spend, plus lifetime spend.
+    """
     return [project_out(db, p) for p in db.query(Project).order_by(Project.id).all()]
 
 
@@ -179,7 +251,8 @@ def model_out(db, model):
     }
 
 
-@app.get("/models", dependencies=ADMIN)
+@app.get("/models", dependencies=ADMIN, tags=["Models"],
+         summary="List the model catalogue")
 def list_models(db: Session = Depends(get_db)):
     """The model catalogue: providers, tiers, estimated prices, state."""
     models = (db.query(Model).join(Provider)
@@ -187,7 +260,8 @@ def list_models(db: Session = Depends(get_db)):
     return {"models": [model_out(db, model) for model in models]}
 
 
-@app.patch("/models/{model_id}", dependencies=ADMIN)
+@app.patch("/models/{model_id}", dependencies=ADMIN, tags=["Models"],
+           summary="Update a model's estimated prices or enabled state")
 def update_model(model_id: int, payload: ModelPatch,
                  db: Session = Depends(get_db)):
     """Update estimated pricing and/or enable or disable a model.
@@ -246,7 +320,8 @@ def _key_or_404(db, project_id, key_id):
 
 
 @app.get("/projects/{project_id}/keys", response_model=list[ApiKeyOut],
-         dependencies=ADMIN)
+         dependencies=ADMIN, tags=["Projects"],
+         summary="List a project's API keys, masked")
 def list_project_keys(project_id: int, db: Session = Depends(get_db)):
     _project_or_404(db, project_id)
     keys = (db.query(ApiKey).filter_by(project_id=project_id)
@@ -255,7 +330,8 @@ def list_project_keys(project_id: int, db: Session = Depends(get_db)):
 
 
 @app.post("/projects/{project_id}/keys/{key_id}/revoke",
-          response_model=ApiKeyOut, dependencies=ADMIN)
+          response_model=ApiKeyOut, dependencies=ADMIN, tags=["Projects"],
+          summary="Revoke an API key")
 def revoke_project_key(project_id: int, key_id: int,
                        db: Session = Depends(get_db)):
     _project_or_404(db, project_id)
@@ -266,7 +342,8 @@ def revoke_project_key(project_id: int, key_id: int,
 
 
 @app.post("/projects/{project_id}/keys/{key_id}/rotate",
-          response_model=ApiKeyRotated, dependencies=ADMIN)
+          response_model=ApiKeyRotated, dependencies=ADMIN, tags=["Projects"],
+          summary="Rotate an API key")
 def rotate_project_key(project_id: int, key_id: int,
                        db: Session = Depends(get_db)):
     """Revoke the old key and issue a replacement, shown once."""
@@ -332,7 +409,8 @@ def log_request(db, **kwargs):
 
 
 def maybe_send_budget_alerts(db, project, spent_before, spent_after):
-    """Fire 80%/100% budget webhooks once each; never raise."""
+    """Fire 80%/100% budget webhooks once each per period; never raise."""
+    ensure_alert_period(db, project)
     if not project.webhook_url or not project.budget_usd:
         return
     before_pct = 100 * spent_before / project.budget_usd
@@ -349,6 +427,9 @@ def maybe_send_budget_alerts(db, project, spent_before, spent_after):
             "budget_usd": project.budget_usd,
             "spent_usd": round(spent_after, 8),
             "budget_used_pct": round(after_pct, 2),
+            "budget_period": project.budget_period or "none",
+            "budget_period_start": (period_start().date().isoformat()
+                                    if is_monthly(project) else None),
             "estimated": True,
         }
         try:
@@ -447,11 +528,13 @@ def execute_chat(db, project, api_key, prompt, tier_request, max_tokens,
     input_estimate = estimate_tokens(prompt)
     worst_case = max(estimate_cost(latest_pricing(db, m.id), input_estimate,
                                    max_tokens) for m in candidates)
-    spent = project_spent(db, project.id)
+    ensure_alert_period(db, project)
+    spent = project_spent(db, project)
     if spent + worst_case > project.budget_usd:
+        period_note = (" this month" if is_monthly(project) else "")
         raise HTTPException(402, f"Project budget exceeded: spent ${spent:.6f} of "
-                                 f"${project.budget_usd:.6f} budget; this request could "
-                                 f"cost up to ${worst_case:.6f} (estimated).")
+                                 f"${project.budget_usd:.6f} budget{period_note}; this "
+                                 f"request could cost up to ${worst_case:.6f} (estimated).")
 
     errors = []
     for attempt, model in enumerate(candidates):
@@ -513,9 +596,17 @@ def execute_chat(db, project, api_key, prompt, tier_request, max_tokens,
     raise HTTPException(502, "All providers failed: " + "; ".join(errors))
 
 
-@app.post("/v1/chat", response_model=ChatResponse)
+@app.post("/v1/chat", response_model=ChatResponse, tags=["Chat"],
+          summary="Send one prompt through the router")
 def chat(payload: ChatRequest, authorization: str | None = Header(default=None),
          db: Session = Depends(get_db)):
+    """Route one prompt to a cheap or strong model.
+
+    Simple prompts go cheap, hard prompts go strong, repeats are
+    served from cache for free, and the reply carries the routing
+    reason and estimated cost. Send "tier": "cheap" or "strong" to
+    override the complexity rules.
+    """
     project, api_key = authenticate(db, authorization)
     return execute_chat(db, project, api_key, payload.prompt, payload.tier,
                         payload.max_tokens)
@@ -536,7 +627,8 @@ def _answer_chunks(answer, size=24):
         piece = word if not current else " " + word
         if current and len(current) + len(piece) > size:
             chunks.append(current)
-            current = word
+            # Keep the separating space so chunks join back exactly.
+            current = " " + word
         else:
             current += piece
     if current or not chunks:
@@ -593,7 +685,8 @@ def _stream_completion(result, requested):
     yield "data: [DONE]\n\n"
 
 
-@app.post("/v1/chat/completions")
+@app.post("/v1/chat/completions", tags=["Chat"],
+          summary="OpenAI-compatible chat completions, routed")
 def chat_completions(payload: OpenAIChatRequest,
                      authorization: str | None = Header(default=None),
                      db: Session = Depends(get_db)):
@@ -673,8 +766,15 @@ def latency_percentile(db, pct):
     return round(float(value or 0.0), 2)
 
 
-@app.get("/dashboard/summary", dependencies=ADMIN)
+@app.get("/dashboard/summary", dependencies=ADMIN, tags=["Dashboard"],
+         summary="Spend, savings, latency, and model mix")
 def dashboard_summary(db: Session = Depends(get_db)):
+    """Dashboard totals, computed in SQL.
+
+    Estimated spend versus premium-only routing, cache hits, latency
+    percentiles, model mix, and per-project budget usage (this
+    month's spend for monthly projects).
+    """
     # All aggregates run in SQL (counts, sums, joins, group-bys) so the
     # dashboard stays fast as the request log grows; nothing loads the
     # whole table into Python. scripts/benchmark.py measures these queries.
@@ -701,16 +801,29 @@ def dashboard_summary(db: Session = Depends(get_db)):
         model_mix.append({"model": name, "tier": tier, "requests": count,
                           "estimated_cost_usd": round(float(cost), 8)})
 
+    # Period spend in one aggregate: monthly projects count only rows
+    # from the first of this UTC month, lifetime projects count all.
+    period_spend = func.coalesce(func.sum(case(
+        (or_(Project.budget_period != "monthly",
+             RequestLog.created_at >= period_start()),
+         RequestLog.estimated_cost_usd), else_=0.0)), 0.0)
+    lifetime_spend = func.coalesce(
+        func.sum(RequestLog.estimated_cost_usd), 0.0)
     spend_rows = (db.query(Project.id, Project.name, Project.budget_usd,
-                           func.coalesce(func.sum(RequestLog.estimated_cost_usd), 0.0))
+                           Project.budget_period, period_spend, lifetime_spend)
                   .outerjoin(RequestLog, RequestLog.project_id == Project.id)
-                  .group_by(Project.id, Project.name, Project.budget_usd)
+                  .group_by(Project.id, Project.name, Project.budget_usd,
+                            Project.budget_period)
                   .order_by(Project.id).all())
     spend_by_project = [{
         "id": project_id, "name": name, "budget_usd": budget,
+        "budget_period": period or "none",
         "spent_usd": round(float(spent), 8),
+        "lifetime_spent_usd": round(float(lifetime), 8),
+        "budget_period_start": (period_start().date().isoformat()
+                                if period == "monthly" else None),
         "budget_used_pct": round(100 * float(spent) / budget, 2) if budget else 0.0,
-    } for project_id, name, budget, spent in spend_rows]
+    } for project_id, name, budget, period, spent, lifetime in spend_rows]
 
     return {
         "total_requests": int(total),
@@ -729,7 +842,8 @@ def dashboard_summary(db: Session = Depends(get_db)):
 
 
 
-@app.get("/dashboard/daily", dependencies=ADMIN)
+@app.get("/dashboard/daily", dependencies=ADMIN, tags=["Dashboard"],
+         summary="Per-day usage for the last N UTC days")
 def dashboard_daily(days: int = Query(14, ge=1, le=90),
                     db: Session = Depends(get_db)):
     """Per-day usage for the last `days` UTC days, oldest first.
@@ -794,11 +908,13 @@ def filtered_requests_query(db, q="", status="", model="", project_id=None):
         query = query.filter(RequestLog.project_id == project_id)
     return query
 
-@app.get("/requests", dependencies=ADMIN)
+@app.get("/requests", dependencies=ADMIN, tags=["Requests"],
+         summary="Search and page through the request log")
 def list_requests(q: str = "", status: str = "", model: str = "",
                   project_id: int | None = None,
                   page: int = Query(1, ge=1), page_size: int = Query(20, ge=1, le=100),
                   db: Session = Depends(get_db)):
+    """Newest first, with search, status, model, and project filters."""
     query = filtered_requests_query(db, q, status, model, project_id)
     total = query.count()
     rows = (query.order_by(RequestLog.created_at.desc(), RequestLog.id.desc())
@@ -832,7 +948,8 @@ def _csv_safe(value):
     return text
 
 
-@app.get("/requests/export.csv", dependencies=ADMIN)
+@app.get("/requests/export.csv", dependencies=ADMIN, tags=["Requests"],
+         summary="Download the request log as CSV")
 def export_requests_csv(q: str = "", status: str = "", model: str = "",
                         project_id: int | None = None,
                         limit: int = Query(10000, ge=1, le=50000),
@@ -861,7 +978,8 @@ def export_requests_csv(q: str = "", status: str = "", model: str = "",
         headers={"Content-Disposition":
                  'attachment; filename="routewise-requests.csv"'})
 
-@app.get("/requests/{request_id}", dependencies=ADMIN)
+@app.get("/requests/{request_id}", dependencies=ADMIN, tags=["Requests"],
+         summary="One request in full")
 def request_detail(request_id: int, db: Session = Depends(get_db)):
     """One request in full: prompt, answer, routing, fallback, cost."""
     row = (db.query(RequestLog, Model, Project)
@@ -910,7 +1028,9 @@ def request_detail(request_id: int, db: Session = Depends(get_db)):
     }
 
 
-@app.post("/evals/run", status_code=202, dependencies=ADMIN)
+@app.post("/evals/run", status_code=202, dependencies=ADMIN,
+          tags=["Evaluations"],
+          summary="Run routed versus premium-only evaluation")
 def start_eval(db: Session = Depends(get_db)):
     """Queue a routed + premium-only evaluation pair.
 
@@ -926,7 +1046,8 @@ def start_eval(db: Session = Depends(get_db)):
             "mock_mode": settings.mock_mode}
 
 
-@app.get("/evals", dependencies=ADMIN)
+@app.get("/evals", dependencies=ADMIN, tags=["Evaluations"],
+         summary="Latest evaluation runs")
 def list_evals(limit: int = Query(10, ge=1, le=50),
                db: Session = Depends(get_db)):
     runs = (db.query(EvalRun).order_by(EvalRun.created_at.desc(), EvalRun.id.desc())
@@ -935,7 +1056,8 @@ def list_evals(limit: int = Query(10, ge=1, le=50),
             "mock_mode": settings.mock_mode}
 
 
-@app.post("/admin/purge-requests", dependencies=ADMIN)
+@app.post("/admin/purge-requests", dependencies=ADMIN, tags=["Admin"],
+          summary="Delete request-log rows older than N days")
 def purge_requests(payload: PurgeRequests, db: Session = Depends(get_db)):
     """Retention purge: delete request-log rows older than the given age.
 
@@ -954,13 +1076,15 @@ def purge_requests(payload: PurgeRequests, db: Session = Depends(get_db)):
             "cutoff": cutoff.isoformat()}
 
 
-@app.get("/settings/routing", dependencies=ADMIN)
+@app.get("/settings/routing", dependencies=ADMIN, tags=["Settings"],
+         summary="Read the routing rules in effect")
 def get_routing_settings(db: Session = Depends(get_db)):
     """The editable routing rules currently in effect."""
     return get_routing_config(db)
 
 
-@app.patch("/settings/routing", dependencies=ADMIN)
+@app.patch("/settings/routing", dependencies=ADMIN, tags=["Settings"],
+           summary="Update routing thresholds and keywords")
 def update_routing_settings(payload: RoutingSettingsPatch,
                             db: Session = Depends(get_db)):
     """Update routing thresholds and/or keyword lists.
@@ -985,7 +1109,8 @@ def update_routing_settings(payload: RoutingSettingsPatch,
     return save_routing_config(db, config)
 
 
-@app.get("/evals/history", dependencies=ADMIN)
+@app.get("/evals/history", dependencies=ADMIN, tags=["Evaluations"],
+         summary="Past evaluation runs, oldest first")
 def eval_history(limit: int = Query(20, ge=2, le=100),
                  db: Session = Depends(get_db)):
     """Past evaluation runs, oldest first, for trend views.

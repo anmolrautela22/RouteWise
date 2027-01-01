@@ -4,8 +4,21 @@ from pydantic import BaseModel, Field, field_validator
 
 
 class ProjectCreate(BaseModel):
-    name: str = Field(min_length=1, max_length=120)
-    budget_usd: float = Field(default=1.0, gt=0, le=100000)
+    """Create a project. The API key is returned once, in the reply."""
+
+    model_config = {"json_schema_extra": {"examples": [{
+        "name": "support-bot",
+        "budget_usd": 25.0,
+        "budget_period": "monthly",
+        "webhook_url": "https://example.test/budget-alerts",
+    }]}}
+
+    name: str = Field(min_length=1, max_length=120,
+                      examples=["support-bot"])
+    budget_usd: float = Field(default=1.0, gt=0, le=100000, examples=[25.0])
+    # none = lifetime budget; monthly = resets each UTC calendar month.
+    budget_period: Literal["none", "monthly"] = Field(
+        default="none", examples=["monthly"])
     owner_email: str | None = Field(default=None, max_length=255)
     webhook_url: str | None = Field(default=None, max_length=500)
 
@@ -21,7 +34,14 @@ class ProjectOut(BaseModel):
     id: int
     name: str
     budget_usd: float
+    # none = lifetime; monthly = current UTC calendar month.
+    budget_period: str = "none"
+    # Estimated spend counting against the budget right now: this
+    # month's spend for monthly projects, lifetime spend otherwise.
     spent_usd: float
+    lifetime_spent_usd: float = 0.0
+    # First day of the current period (monthly projects only).
+    budget_period_start: str | None = None
     budget_used_pct: float
     webhook_url: str | None = None
 
@@ -31,7 +51,16 @@ class ProjectCreated(ProjectOut):
 
 
 class ChatRequest(BaseModel):
-    prompt: str = Field(min_length=1, max_length=8000)
+    """One prompt through the router."""
+
+    model_config = {"json_schema_extra": {"examples": [{
+        "prompt": "Summarise this ticket in one line.",
+        "max_tokens": 256,
+        "tier": "auto",
+    }]}}
+
+    prompt: str = Field(min_length=1, max_length=8000,
+                        examples=["Summarise this ticket in one line."])
     max_tokens: int = Field(default=256, ge=1, le=1024)
     # auto = complexity rules decide; cheap/strong force that tier.
     tier: Literal["auto", "cheap", "strong"] = "auto"
@@ -75,9 +104,19 @@ class OpenAIMessage(BaseModel):
 
 
 class OpenAIChatRequest(BaseModel):
+    """OpenAI-shaped chat completions payload."""
+
+    model_config = {"json_schema_extra": {"examples": [{
+        "model": "auto",
+        "messages": [{"role": "user",
+                      "content": "Say hello in one line."}],
+        "stream": False,
+    }]}}
+
     # "auto"/"cheap"/"strong" route by tier; a catalogue model name pins
     # that model. Anything else is rejected with the valid choices listed.
-    model: str = Field(default="auto", min_length=1, max_length=120)
+    model: str = Field(default="auto", min_length=1, max_length=120,
+                       examples=["auto"])
     messages: list[OpenAIMessage] = Field(min_length=1, max_length=100)
     max_tokens: int | None = Field(default=None, ge=1, le=1024)
     temperature: float | None = None  # accepted for compatibility, not used
