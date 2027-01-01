@@ -1,8 +1,11 @@
 import { useCallback, useEffect, useState } from "react";
 import {
   api,
+  forgetAdminToken,
+  storedAdminToken,
   type ApiKeyInfo,
   type ChatResponse,
+  type DailyUsage,
   type DashboardSummary,
   type EvalRun,
   type RequestPage,
@@ -28,17 +31,27 @@ export default function App() {
   const [projectKeys, setProjectKeys] = useState<ApiKeyInfo[]>([]);
   const [newKey, setNewKey] = useState("");
   const [busy, setBusy] = useState(false);
+  const [daily, setDaily] = useState<DailyUsage[]>([]);
+  const [hasAdminToken, setHasAdminToken] = useState(() => Boolean(storedAdminToken()));
+
+  useEffect(() => {
+    const sync = () => setHasAdminToken(Boolean(storedAdminToken()));
+    window.addEventListener("routewise-admin-token", sync);
+    return () => window.removeEventListener("routewise-admin-token", sync);
+  }, []);
 
   const refresh = useCallback(async () => {
     try {
-      const [summaryData, requestData, evalData] = await Promise.all([
+      const [summaryData, requestData, evalData, dailyData] = await Promise.all([
         api.summary(),
         api.requests({ q: search, status, page, pageSize: 10 }),
         api.evals(),
+        api.daily(14),
       ]);
       setSummary(summaryData);
       setRequests(requestData);
       setEvalRuns(evalData.runs);
+      setDaily(dailyData.days);
       setError("");
     } catch (err) {
       setError(err instanceof Error ? err.message : "Could not reach the RouteWise API.");
@@ -152,7 +165,12 @@ export default function App() {
       <header>
         <h1>RouteWise</h1>
         <p>Simple requests to cheap models. Hard requests to strong models. Every decision logged.</p>
-        {summary?.mock_mode && <span className="badge">Mock providers</span>}
+        {summary?.mock_mode && <span className="badge">Mock providers</span>}{" "}
+        {hasAdminToken && (
+          <button className="badge-button" onClick={() => { forgetAdminToken(); void refresh(); }}>
+            Forget admin token
+          </button>
+        )}
       </header>
 
       {error && <div className="error">{error}</div>}
@@ -163,6 +181,42 @@ export default function App() {
         <div className="card"><span>Saved vs premium-only</span><strong>{money(summary?.estimated_cost_saved_usd ?? 0)}</strong></div>
         <div className="card"><span>Cache hits</span><strong>{summary?.cache_hits ?? 0}</strong></div>
         <div className="card"><span>Latency p50 / p95</span><strong>{summary?.latency_p50_ms ?? 0} / {summary?.latency_p95_ms ?? 0} ms</strong></div>
+      </section>
+
+      <section className="panel" style={{ marginBottom: 14 }}>
+        <h2>Daily usage</h2>
+        <p className="muted">
+          Requests per day for the last 14 days (UTC). Light is cheap tier,
+          green is strong tier, red is errors. Hover a bar for the day's
+          estimated cost and cache hits.
+        </p>
+        <div className="daily-chart">
+          {daily.map((day) => {
+            const max = Math.max(1, ...daily.map((d) => d.requests));
+            const pct = (value: number) => `${(value / max) * 100}%`;
+            return (
+              <div className="daily-col" key={day.date}
+                   title={`${day.date}: ${day.requests} requests, ${money(day.estimated_cost_usd)} estimated, ${day.cache_hits} cache hits, ${day.errors} errors`}>
+                <span className="daily-count">{day.requests || ""}</span>
+                <div className="daily-bar">
+                  {day.errors > 0 && (
+                    <div className="daily-errors" style={{ height: pct(day.errors) }} />
+                  )}
+                  {day.strong_requests > 0 && (
+                    <div className="daily-strong" style={{ height: pct(day.strong_requests) }} />
+                  )}
+                  {day.cheap_requests > 0 && (
+                    <div className="daily-cheap" style={{ height: pct(day.cheap_requests) }} />
+                  )}
+                </div>
+                <span className="daily-label">{day.date.slice(5)}</span>
+              </div>
+            );
+          })}
+        </div>
+        {daily.length > 0 && daily.every((day) => day.requests === 0) && (
+          <p className="muted">No requests in the last 14 days yet.</p>
+        )}
       </section>
 
       <section className="grid">
@@ -352,10 +406,12 @@ export default function App() {
           </select>
         </div>
         <p>
-          <a className="button-link" href={api.exportCsvUrl({ q: search, status })}
-             download="routewise-requests.csv">
+          <button onClick={() => {
+            api.downloadCsv({ q: search, status }).catch((err) =>
+              setError(err instanceof Error ? err.message : "CSV export failed."));
+          }}>
             Download CSV
-          </a>
+          </button>
           <span className="muted"> Exports the current search and status filter.</span>
         </p>
         <table>

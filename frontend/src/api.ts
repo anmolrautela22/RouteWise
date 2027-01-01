@@ -107,16 +107,76 @@ export interface RotatedKey {
   revoked_key_id: number;
 }
 
+export interface DailyUsage {
+  date: string;
+  requests: number;
+  estimated_cost_usd: number;
+  cache_hits: number;
+  errors: number;
+  cheap_requests: number;
+  strong_requests: number;
+}
+
 export interface EvalList {
   runs: EvalRun[];
   mock_mode: boolean;
 }
 
+// The admin token lives only in session storage: this tab, until it
+// closes. It is sent on dashboard/project/key/eval calls, never on chat
+// calls, which use the project API key instead.
+const ADMIN_TOKEN_KEY = "routewise_admin_token";
+
+export function storedAdminToken(): string {
+  return sessionStorage.getItem(ADMIN_TOKEN_KEY) ?? "";
+}
+
+export function forgetAdminToken(): void {
+  sessionStorage.removeItem(ADMIN_TOKEN_KEY);
+  window.dispatchEvent(new Event("routewise-admin-token"));
+}
+
+function saveAdminToken(token: string): void {
+  sessionStorage.setItem(ADMIN_TOKEN_KEY, token);
+  window.dispatchEvent(new Event("routewise-admin-token"));
+}
+
+function isChatCall(init?: RequestInit): boolean {
+  const headers = (init?.headers ?? {}) as Record<string, string>;
+  return "Authorization" in headers;
+}
+
+async function rawFetch(path: string, init?: RequestInit): Promise<Response> {
+  const token = storedAdminToken();
+  const headers: Record<string, string> = {
+    "Content-Type": "application/json",
+    ...((init?.headers ?? {}) as Record<string, string>),
+  };
+  if (token && !isChatCall(init)) headers["X-Admin-Token"] = token;
+  return fetch(`${API_URL}${path}`, { ...init, headers });
+}
+
+async function fetchWithAdminPrompt(
+  path: string,
+  init?: RequestInit,
+): Promise<Response> {
+  let response = await rawFetch(path, init);
+  if (response.status === 401 && !isChatCall(init)) {
+    // The gateway has an admin token set. Ask once, keep it for this
+    // tab only, and retry the call that was refused.
+    const entered = window.prompt(
+      "This RouteWise gateway needs its admin token.",
+    );
+    if (entered) {
+      saveAdminToken(entered.trim());
+      response = await rawFetch(path, init);
+    }
+  }
+  return response;
+}
+
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
-  const response = await fetch(`${API_URL}${path}`, {
-    headers: { "Content-Type": "application/json", ...(init?.headers ?? {}) },
-    ...init,
-  });
+  const response = await fetchWithAdminPrompt(path, init);
   if (!response.ok) {
     const body = (await response.json().catch(() => null)) as { detail?: string } | null;
     throw new Error(body?.detail ?? `Request failed (${response.status})`);
@@ -126,6 +186,8 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
 
 export const api = {
   summary: () => request<DashboardSummary>("/dashboard/summary"),
+  daily: (days = 14) =>
+    request<{ days: DailyUsage[] }>(`/dashboard/daily?days=${days}`),
   projects: () => request<Project[]>("/projects"),
   createProject: (name: string, budgetUsd: number) =>
     request<ProjectCreated>("/projects", {
@@ -152,12 +214,23 @@ export const api = {
     request<ApiKeyInfo>(`/projects/${projectId}/keys/${keyId}/revoke`, { method: "POST" }),
   rotateKey: (projectId: number, keyId: number) =>
     request<RotatedKey>(`/projects/${projectId}/keys/${keyId}/rotate`, { method: "POST" }),
-  exportCsvUrl: (params: { q?: string; status?: string }) => {
+  downloadCsv: async (params: { q?: string; status?: string }) => {
     const query = new URLSearchParams();
     if (params.q) query.set("q", params.q);
     if (params.status) query.set("status", params.status);
     const suffix = query.toString();
-    return `${API_URL}/requests/export.csv${suffix ? `?${suffix}` : ""}`;
+    const response = await fetchWithAdminPrompt(
+      `/requests/export.csv${suffix ? `?${suffix}` : ""}`,
+    );
+    if (!response.ok) {
+      throw new Error(`CSV export failed (${response.status})`);
+    }
+    const url = URL.createObjectURL(await response.blob());
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = "routewise-requests.csv";
+    link.click();
+    URL.revokeObjectURL(url);
   },
   evals: () => request<EvalList>("/evals"),
   runEvals: () => request<EvalList>("/evals/run", { method: "POST" }),

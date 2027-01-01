@@ -11,6 +11,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from app.cache import cache
+from app.circuit import breaker
 from app.db import Base, SessionLocal, engine
 from app.catalog import seed_catalog
 from app.main import app
@@ -26,6 +27,7 @@ def client():
     db.close()
     cache.clear()
     limiter.clear()
+    breaker.clear()
     with TestClient(app) as test_client:
         yield test_client
 

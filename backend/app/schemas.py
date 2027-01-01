@@ -78,3 +78,5 @@ class OpenAIChatRequest(BaseModel):
     messages: list[OpenAIMessage] = Field(min_length=1, max_length=100)
     max_tokens: int | None = Field(default=None, ge=1, le=1024)
     temperature: float | None = None  # accepted for compatibility, not used
+    # stream=true replies with Server-Sent Events in OpenAI chunk shape.
+    stream: bool = False

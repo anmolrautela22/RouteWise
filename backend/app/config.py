@@ -34,6 +34,17 @@ class Settings:
     provider_timeout_seconds = float(os.getenv("PROVIDER_TIMEOUT_SECONDS", "30"))
     provider_retry_backoff_seconds = float(
         os.getenv("PROVIDER_RETRY_BACKOFF_SECONDS", "0.5"))
+    # Optional admin token. When ADMIN_TOKEN is set, dashboard, project,
+    # key-management, request-log, and eval endpoints require it in the
+    # X-Admin-Token header (or as a Bearer token). Chat endpoints keep
+    # using per-project API keys either way. Unset keeps the open local
+    # behaviour.
+    admin_token = os.getenv("ADMIN_TOKEN", "")
+    # Provider circuit breaker: skip a provider after this many
+    # consecutive failures, for the cooldown window, then trial it again.
+    # Set CIRCUIT_FAILURE_THRESHOLD=0 to disable.
+    circuit_failure_threshold = int(os.getenv("CIRCUIT_FAILURE_THRESHOLD", "3"))
+    circuit_cooldown_seconds = float(os.getenv("CIRCUIT_COOLDOWN_SECONDS", "60"))
     cors_origins = [origin.strip() for origin in
                     os.getenv("CORS_ORIGINS", "http://localhost:5173").split(",")
                     if origin.strip()]

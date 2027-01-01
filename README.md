@@ -55,6 +55,25 @@ saved, latency, model mix, and budget usage.
   `PROVIDER_RETRY_BACKOFF_SECONDS` on timeouts, network errors, rate
   limits, and provider 5xx replies. Bad requests fail immediately, and
   tier fallback still applies after that.
+- **Streaming.** `POST /v1/chat/completions` with `"stream": true`
+  replies with Server-Sent Events in the OpenAI chunk shape, ending in
+  `[DONE]`. Routing, auth, rate limits, budgets, cache, and logging run
+  exactly once, before the first chunk.
+- **Admin token.** Set `ADMIN_TOKEN` and the dashboard, project,
+  key-management, request-log, and evaluation endpoints require it in
+  the `X-Admin-Token` header. The dashboard asks for it once and keeps
+  it only in that browser tab's session storage. Chat endpoints keep
+  per-project API keys either way, and leaving the token unset keeps
+  the open local behaviour.
+- **Daily usage.** `GET /dashboard/daily?days=14` aggregates requests,
+  estimated cost, cache hits, errors, and the cheap/strong split per
+  UTC day in one SQL query. The dashboard draws it as a bar chart.
+- **Provider circuit breaker.** After `CIRCUIT_FAILURE_THRESHOLD`
+  consecutive failures from one provider (3 by default, 0 disables),
+  the gateway skips it for `CIRCUIT_COOLDOWN_SECONDS` (60 by default)
+  and falls back instead, logging the skip. One trial request is let
+  through after the cooldown; success closes the circuit, failure
+  opens it again.
 - **Budget alerts.** Give a project a `webhook_url` and RouteWise POSTs
   a small JSON alert when estimated spend crosses 80% and 100% of its
   budget, once per threshold. A failing webhook never breaks a chat
@@ -128,6 +147,16 @@ Or use the OpenAI-compatible endpoint. `model` accepts `auto`, `cheap`,
 ```powershell
 curl -X POST http://localhost:8000/v1/chat/completions -H "Authorization: Bearer <your-key>" -H "Content-Type: application/json" -d "{\"model\":\"auto\",\"messages\":[{\"role\":\"user\",\"content\":\"Say hello in one line.\"}]}"
 ```
+
+Stream a reply, and check daily usage:
+
+```powershell
+curl -N -X POST http://localhost:8000/v1/chat/completions -H "Authorization: Bearer <your-key>" -H "Content-Type: application/json" -d "{\"model\":\"auto\",\"stream\":true,\"messages\":[{\"role\":\"user\",\"content\":\"Say hello in one line.\"}]}"
+curl "http://localhost:8000/dashboard/daily?days=14"
+```
+
+If `ADMIN_TOKEN` is set, dashboard calls need the header too:
+`-H "X-Admin-Token: <your-admin-token>"`.
 
 Manage keys and export the log:
 
@@ -211,8 +240,18 @@ npm run build
 - Budget alerts fire on estimated spend, so they inherit the pricing
   estimate caveat above.
 - The OpenAI-compatible endpoint covers chat completions only: no
-  streaming, tools, or embeddings, and `temperature` is accepted but
-  ignored. Multi-turn messages are flattened into one prompt.
-- Dashboard and key-management endpoints have no login of their own;
-  they are built for local use. Put real authentication in front before
-  exposing them beyond your own machine.
+  tools or embeddings, and `temperature` is accepted but ignored.
+  Multi-turn messages are flattened into one prompt. Streaming frames
+  the finished answer into chunks, so for real providers it does not
+  improve time-to-first-token yet; true upstream streaming is future
+  work.
+- The admin token is a single shared secret, not user accounts. It is
+  enough to keep a deployed dashboard private, but a team deployment
+  would want real logins and per-user permissions. Leaving
+  `ADMIN_TOKEN` unset means anyone who can reach the gateway can use
+  the dashboard endpoints, which is fine on your own machine only.
+- The circuit breaker and rate limiter keep state in memory per
+  gateway process. A multi-instance deploy would move both to Redis,
+  where the prompt cache already lives.
+- Daily usage groups by UTC calendar day, so late-evening local
+  traffic can land on the next day's bar.

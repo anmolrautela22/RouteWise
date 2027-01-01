@@ -1,9 +1,12 @@
 import csv
 import hashlib
+import hmac
+import json
 import io
 import math
 import time
 import uuid
+from datetime import datetime, timedelta, timezone
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Query
 from fastapi.responses import StreamingResponse
@@ -12,6 +15,7 @@ from sqlalchemy import case, func
 from sqlalchemy.orm import Session
 
 from .cache import cache, cache_key
+from .circuit import breaker
 from .catalog import estimate_cost, latest_pricing, seed_catalog
 from .config import settings
 from .db import Base, SessionLocal, engine, get_db
@@ -39,7 +43,7 @@ async def lifespan(_app):
     yield
 
 
-app = FastAPI(title="RouteWise", version="0.4.0", lifespan=lifespan)
+app = FastAPI(title="RouteWise", version="0.5.0", lifespan=lifespan)
 app.add_middleware(CORSMiddleware, allow_origins=settings.cors_origins,
                    allow_methods=["*"], allow_headers=["*"])
 
@@ -58,13 +62,36 @@ def project_out(db, project):
             "webhook_url": project.webhook_url}
 
 
+def require_admin(x_admin_token: str | None = Header(default=None,
+                                                      alias="X-Admin-Token"),
+                  authorization: str | None = Header(default=None)):
+    """Guard dashboard/project/key/eval endpoints when ADMIN_TOKEN is set.
+
+    Unset keeps the open local behaviour. Chat endpoints never use this;
+    they keep per-project API-key auth.
+    """
+    if not settings.admin_token:
+        return
+    supplied = x_admin_token
+    if not supplied and authorization and authorization.lower().startswith("bearer "):
+        supplied = authorization[7:].strip()
+    if not supplied or not hmac.compare_digest(supplied, settings.admin_token):
+        raise HTTPException(
+            401, "Admin token required. Send it in the X-Admin-Token header.",
+            headers={"WWW-Authenticate": "Bearer"})
+
+
+ADMIN = [Depends(require_admin)]
+
+
 @app.get("/health")
 def health():
-    return {"status": "ok", "version": "0.4.0", "mock_mode": settings.mock_mode,
+    return {"status": "ok", "version": "0.5.0", "mock_mode": settings.mock_mode,
             "database": "postgresql" if settings.database_url.startswith("postgres") else "sqlite"}
 
 
-@app.post("/projects", response_model=ProjectCreated, status_code=201)
+@app.post("/projects", response_model=ProjectCreated, status_code=201,
+          dependencies=ADMIN)
 def create_project(payload: ProjectCreate, db: Session = Depends(get_db)):
     owner_id = None
     if payload.owner_email:
@@ -85,7 +112,7 @@ def create_project(payload: ProjectCreate, db: Session = Depends(get_db)):
     return {**project_out(db, project), "api_key": raw_key}
 
 
-@app.get("/projects", response_model=list[ProjectOut])
+@app.get("/projects", response_model=list[ProjectOut], dependencies=ADMIN)
 def list_projects(db: Session = Depends(get_db)):
     return [project_out(db, p) for p in db.query(Project).order_by(Project.id).all()]
 
@@ -112,7 +139,8 @@ def _key_or_404(db, project_id, key_id):
     return key
 
 
-@app.get("/projects/{project_id}/keys", response_model=list[ApiKeyOut])
+@app.get("/projects/{project_id}/keys", response_model=list[ApiKeyOut],
+         dependencies=ADMIN)
 def list_project_keys(project_id: int, db: Session = Depends(get_db)):
     _project_or_404(db, project_id)
     keys = (db.query(ApiKey).filter_by(project_id=project_id)
@@ -120,7 +148,8 @@ def list_project_keys(project_id: int, db: Session = Depends(get_db)):
     return [api_key_out(key) for key in keys]
 
 
-@app.post("/projects/{project_id}/keys/{key_id}/revoke", response_model=ApiKeyOut)
+@app.post("/projects/{project_id}/keys/{key_id}/revoke",
+          response_model=ApiKeyOut, dependencies=ADMIN)
 def revoke_project_key(project_id: int, key_id: int,
                        db: Session = Depends(get_db)):
     _project_or_404(db, project_id)
@@ -131,7 +160,7 @@ def revoke_project_key(project_id: int, key_id: int,
 
 
 @app.post("/projects/{project_id}/keys/{key_id}/rotate",
-          response_model=ApiKeyRotated)
+          response_model=ApiKeyRotated, dependencies=ADMIN)
 def rotate_project_key(project_id: int, key_id: int,
                        db: Session = Depends(get_db)):
     """Revoke the old key and issue a replacement, shown once."""
@@ -264,17 +293,27 @@ def execute_chat(db, project, api_key, prompt, tier_request, max_tokens,
     errors = []
     for attempt, model in enumerate(candidates):
         provider = db.query(Provider).filter_by(id=model.provider_id).first()
+        allowed, skip_reason = breaker.allow(
+            provider.name, settings.circuit_failure_threshold,
+            settings.circuit_cooldown_seconds)
+        if not allowed:
+            errors.append(f"{model.name}: skipped, {skip_reason}")
+            continue
         try:
             answer, input_tokens, output_tokens = call_model(
                 provider.name, model.name, prompt, max_tokens, attempt=attempt)
         except ProviderError as exc:
+            breaker.record_failure(
+                provider.name, settings.circuit_failure_threshold,
+                settings.circuit_cooldown_seconds)
             errors.append(f"{model.name}: {exc}")
             continue
+        breaker.record_success(provider.name)
         latency = (time.perf_counter() - started) * 1000
         cost = estimate_cost(latest_pricing(db, model.id), input_tokens, output_tokens)
         premium_cost = estimate_cost(premium_pricing, input_tokens, output_tokens)
-        final_reason = reason if attempt == 0 else (
-            reason + f"; fallback after {errors[-1]}")
+        final_reason = reason if not errors else (
+            reason + "; fallback after " + "; ".join(errors))
         response = {"answer": answer, "model": model.name, "provider": provider.name,
                     "tier": tier, "routing_reason": final_reason, "cache_hit": False,
                     "input_tokens": input_tokens, "output_tokens": output_tokens,
@@ -316,6 +355,70 @@ def _message_text(content):
     return " ".join(part for part in parts if part)
 
 
+def _answer_chunks(answer, size=24):
+    """Split an answer into word-boundary chunks that join back exactly."""
+    chunks, current = [], ""
+    for word in answer.split(" "):
+        piece = word if not current else " " + word
+        if current and len(current) + len(piece) > size:
+            chunks.append(current)
+            current = word
+        else:
+            current += piece
+    if current or not chunks:
+        chunks.append(current)
+    return chunks
+
+
+def _stream_completion(result, requested):
+    """Server-Sent Events in OpenAI chat.completion.chunk shape.
+
+    Routing, auth, rate limiting, budget, cache, and logging already ran
+    exactly once in execute_chat before this generator starts; this only
+    frames the finished answer. Mock answers stream chunk by chunk, and
+    real provider answers are streamed the same way once complete, so
+    time-to-first-token is not improved for real providers yet.
+    """
+    completion_id = f"chatcmpl-{uuid.uuid4().hex[:24]}"
+    created = int(time.time())
+    routewise = {
+        "requested_model": requested,
+        "provider": result["provider"],
+        "tier": result["tier"],
+        "routing_reason": result["routing_reason"],
+        "cache_hit": result["cache_hit"],
+        "estimated_cost_usd": result["estimated_cost_usd"],
+        "latency_ms": result["latency_ms"],
+        "mock": result["mock"],
+    }
+
+    def frame(delta, finish_reason=None, extra=None):
+        chunk = {
+            "id": completion_id,
+            "object": "chat.completion.chunk",
+            "created": created,
+            "model": result["model"],
+            "choices": [{"index": 0, "delta": delta,
+                         "finish_reason": finish_reason}],
+        }
+        if extra:
+            chunk.update(extra)
+        return f"data: {json.dumps(chunk)}\n\n"
+
+    yield frame({"role": "assistant", "content": ""})
+    for piece in _answer_chunks(result["answer"]):
+        yield frame({"content": piece})
+    yield frame({}, finish_reason="stop", extra={
+        "usage": {
+            "prompt_tokens": result["input_tokens"],
+            "completion_tokens": result["output_tokens"],
+            "total_tokens": result["input_tokens"] + result["output_tokens"],
+        },
+        "routewise": routewise,
+    })
+    yield "data: [DONE]\n\n"
+
+
 @app.post("/v1/chat/completions")
 def chat_completions(payload: OpenAIChatRequest,
                      authorization: str | None = Header(default=None),
@@ -347,6 +450,12 @@ def chat_completions(payload: OpenAIChatRequest,
                      f"or one of: {', '.join(names)}.")
     result = execute_chat(db, project, api_key, prompt, tier_request,
                           payload.max_tokens or 256, forced_model=forced_model)
+    if payload.stream:
+        return StreamingResponse(
+            _stream_completion(result, requested),
+            media_type="text/event-stream",
+            headers={"Cache-Control": "no-cache",
+                     "X-Accel-Buffering": "no"})
     return {
         "id": f"chatcmpl-{uuid.uuid4().hex[:24]}",
         "object": "chat.completion",
@@ -390,7 +499,7 @@ def latency_percentile(db, pct):
     return round(float(value or 0.0), 2)
 
 
-@app.get("/dashboard/summary")
+@app.get("/dashboard/summary", dependencies=ADMIN)
 def dashboard_summary(db: Session = Depends(get_db)):
     # All aggregates run in SQL (counts, sums, joins, group-bys) so the
     # dashboard stays fast as the request log grows; nothing loads the
@@ -446,6 +555,57 @@ def dashboard_summary(db: Session = Depends(get_db)):
 
 
 
+@app.get("/dashboard/daily", dependencies=ADMIN)
+def dashboard_daily(days: int = Query(14, ge=1, le=90),
+                    db: Session = Depends(get_db)):
+    """Per-day usage for the last `days` UTC days, oldest first.
+
+    One SQL aggregation grouped by calendar day (func.date works on both
+    SQLite and PostgreSQL); days with no traffic are filled with zeros
+    so the dashboard chart always has a full window.
+    """
+    today = datetime.now(timezone.utc).date()
+    start_day = today - timedelta(days=days - 1)
+    start = datetime(start_day.year, start_day.month, start_day.day,
+                     tzinfo=timezone.utc)
+    day = func.date(RequestLog.created_at)
+    rows = (db.query(
+                day,
+                func.count(RequestLog.id),
+                func.coalesce(func.sum(RequestLog.estimated_cost_usd), 0.0),
+                func.coalesce(func.sum(case(
+                    (RequestLog.cache_hit.is_(True), 1), else_=0)), 0),
+                func.coalesce(func.sum(case(
+                    (RequestLog.status == "error", 1), else_=0)), 0),
+                func.coalesce(func.sum(case(
+                    (Model.tier == "cheap", 1), else_=0)), 0),
+                func.coalesce(func.sum(case(
+                    (Model.tier == "strong", 1), else_=0)), 0),
+            )
+            .outerjoin(Model, RequestLog.model_id == Model.id)
+            .filter(RequestLog.created_at >= start)
+            .group_by(day)
+            .all())
+    by_day = {}
+    for row in rows:
+        key = row[0].isoformat() if hasattr(row[0], "isoformat") else str(row[0])
+        by_day[key] = row
+    result = []
+    for offset in range(days):
+        date = start_day + timedelta(days=offset)
+        row = by_day.get(date.isoformat())
+        result.append({
+            "date": date.isoformat(),
+            "requests": int(row[1]) if row else 0,
+            "estimated_cost_usd": round(float(row[2]), 8) if row else 0.0,
+            "cache_hits": int(row[3]) if row else 0,
+            "errors": int(row[4]) if row else 0,
+            "cheap_requests": int(row[5]) if row else 0,
+            "strong_requests": int(row[6]) if row else 0,
+        })
+    return {"days": result}
+
+
 def filtered_requests_query(db, q="", status="", model="", project_id=None):
     query = (db.query(RequestLog, Model.name, Project.name)
              .outerjoin(Model, RequestLog.model_id == Model.id)
@@ -460,7 +620,7 @@ def filtered_requests_query(db, q="", status="", model="", project_id=None):
         query = query.filter(RequestLog.project_id == project_id)
     return query
 
-@app.get("/requests")
+@app.get("/requests", dependencies=ADMIN)
 def list_requests(q: str = "", status: str = "", model: str = "",
                   project_id: int | None = None,
                   page: int = Query(1, ge=1), page_size: int = Query(20, ge=1, le=100),
@@ -497,7 +657,7 @@ def _csv_safe(value):
     return text
 
 
-@app.get("/requests/export.csv")
+@app.get("/requests/export.csv", dependencies=ADMIN)
 def export_requests_csv(q: str = "", status: str = "", model: str = "",
                         project_id: int | None = None,
                         limit: int = Query(10000, ge=1, le=50000),
@@ -523,7 +683,7 @@ def export_requests_csv(q: str = "", status: str = "", model: str = "",
         headers={"Content-Disposition":
                  'attachment; filename="routewise-requests.csv"'})
 
-@app.post("/evals/run", status_code=202)
+@app.post("/evals/run", status_code=202, dependencies=ADMIN)
 def start_eval(db: Session = Depends(get_db)):
     """Queue a routed + premium-only evaluation pair.
 
@@ -539,7 +699,7 @@ def start_eval(db: Session = Depends(get_db)):
             "mock_mode": settings.mock_mode}
 
 
-@app.get("/evals")
+@app.get("/evals", dependencies=ADMIN)
 def list_evals(limit: int = Query(10, ge=1, le=50),
                db: Session = Depends(get_db)):
     runs = (db.query(EvalRun).order_by(EvalRun.created_at.desc(), EvalRun.id.desc())
